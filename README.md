@@ -139,7 +139,8 @@ C drivers must be compiled with `-fPIC`, as in `capi/Makefile`.
 Source files and case checks are literate documents, as in Basilisk: the top-level `# ` comments
 are markdown, equations included, and the rest is code. `julia bin/show.jl src/poisson.jl` renders
 a file as a page in the browser (`julia bin/show.jl src cases` for an index of all files). The page
-is made in a temporary folder; nothing is generated in the repository.
+is made in a temporary folder; nothing is generated in the repository. The same pages are built on
+each push and published at <https://nscapin.github.io/JNavier_Stokes/>.
 
 ## Layout
 

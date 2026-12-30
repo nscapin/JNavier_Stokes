@@ -7,6 +7,7 @@
 #
 #     julia bin/show.jl src/poisson.jl        # one page
 #     julia bin/show.jl src cases             # an index of all the .jl files in these folders
+#     julia bin/show.jl --out site src cases  # write the pages into site/, open nothing
 
 using Markdown
 
@@ -58,23 +59,31 @@ page(title, body) = """
     $body
     """
 
+# `--out dir` writes the pages into `dir` and opens nothing: this is how the website is built
+# (`.github/workflows/pages.yml`). The index page is the README followed by the list of files.
+args = copy(ARGS)
+i = findfirst(==("--out"), args)
+out = i === nothing ? nothing : (o = args[i+1]; deleteat!(args, i:i+1); o)
+
 files = String[]
-for a in ARGS
+for a in args
     isdir(a) ? append!(files, sort(filter(endswith(".jl"), [joinpath(r, f) for (r, _, fs) in walkdir(a) for f in fs]))) :
                push!(files, a)
 end
-isempty(files) && (println("usage: julia bin/show.jl file.jl|folder ..."); exit(1))
+isempty(files) && (println("usage: julia bin/show.jl [--out dir] file.jl|folder ..."); exit(1))
 
-dir = mktempdir(; cleanup = false)
+dir = out === nothing ? mktempdir(; cleanup = false) : mkpath(out)
 name(f) = replace(f, r"^\./" => "", "/" => "_") * ".html"
 for f in files
     write(joinpath(dir, name(f)), page(f, tohtml(literate(f))))
 end
-first_page = if length(files) == 1
+first_page = if length(files) == 1 && out === nothing
     joinpath(dir, name(files[1]))
 else
-    write(joinpath(dir, "index.html"), page("index", join(("<p><a href=\"$(name(f))\">$f</a></p>" for f in files), "\n")))
+    readme = isfile("README.md") ? tohtml(read("README.md", String)) : ""
+    list = join(("<li><a href=\"$(name(f))\">$f</a></li>" for f in files), "\n")
+    write(joinpath(dir, "index.html"), page("JNavierStokes", readme * "<h2>Source files</h2>\n<ul>\n$list\n</ul>"))
     joinpath(dir, "index.html")
 end
 println(first_page)
-run(`$(Sys.isapple() ? "open" : "xdg-open") $first_page`; wait = false)
+out === nothing && run(`$(Sys.isapple() ? "open" : "xdg-open") $first_page`; wait = false)
