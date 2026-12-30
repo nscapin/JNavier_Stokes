@@ -1,0 +1,28 @@
+name = "JNavierStokes"
+uuid = "5d2b6f3e-8c1a-4e7b-9f3d-2a6c8e4b1f70"
+version = "0.1.0"
+authors = ["N. Scapin"]
+
+[deps]
+FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
+ImplicitGlobalGrid = "4d7a3746-15be-11ea-1130-334b0c4f5fa0"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MPI = "da04e1cc-30fd-572f-bb4f-1f8673147195"
+MPIPreferences = "3da0fdf6-3ccc-4f1b-acd9-58baa6c99267"
+ParallelStencil = "94395366-693c-11ea-3b26-d9b7aac5d958"
+PencilArrays = "0e08944d-e94e-41b1-9406-dcf66b6a9d2e"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+FFTW = "1.10.0"
+ImplicitGlobalGrid = "0.18.0"
+LinearAlgebra = "1.13.0"
+MPI = "0.20.29"
+MPIPreferences = "0.1.12"
+ParallelStencil = "0.17.2"
+PencilArrays = "0.19.13"
+Printf = "1.11.0"
+Random = "1.11.0"
+Test = "1.11.0"
