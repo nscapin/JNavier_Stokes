@@ -1,13 +1,13 @@
 # # Initial conditions
 #
 # `init_velocity!` and `init_scalar!` fill the velocity, pressure and scalar fields of a new run
-# from the names `inivel` and `iniscal` of the input; `add_noise!` adds a random perturbation.
+# from the `init` of the setup and of each tracer; `add_noise!` adds a random perturbation.
 # Most velocity fields are a one-dimensional profile $u_s(x_n)$ of the streamwise component
 # along the wall-normal direction, optionally multiplied by a profile along the transverse
 # direction (ducts), rescaled to a prescribed bulk velocity and perturbed. The others are
 # analytic periodic solutions (Taylor-Green, Antuono).
 #
-# Two choices are made for reproducibility, so that the same input always gives the same
+# Two choices are made for reproducibility, so that the same setup always gives the same
 # field to the last bit: the transcendental functions are the ones of glibc's libm (called
 # through `ccall`, since Julia's own versions can differ by an ulp), and some constants are
 # written in single precision and widened to `Float64`. Likewise, the random numbers come from
@@ -102,49 +102,44 @@ end
 
 # ## Velocity
 #
-# The streamwise direction `ids` is $x$ unless the name ends in `-x`, `-y` or `-z` (e.g.
-# `poi-z`). The wall-normal direction `idn` and the transverse direction `idt` follow from it,
-# and `us`, `ut`, `un` are the arrays of the streamwise, transverse and normal components. The
-# profiles are evaluated at the cell centres along `idn` (`rn`) and `idt` (`rt`), on the
-# indices $0:n+1$.
+# The streamwise direction `ids` is `along` ($x$ by default). The wall-normal direction `idn` and
+# the transverse direction `idt` follow from it, and `us`, `ut`, `un` are the arrays of the
+# streamwise, transverse and normal components. The profiles are evaluated at the cell centres
+# along `idn` (`rn`) and `idt` (`rt`), on the indices $0:n+1$.
 #
-# The names `hcp`, `hcl` and `hdc` are half channels: the profile length is twice the domain
-# height, so the domain holds the lower half of the channel profile. With `poi` and `log` and
-# walls also along the transverse direction (duct), the profile is the product of the two 1D
-# profiles. The cases:
+# With `half = true` the profile length is twice the domain height, so the domain holds the lower
+# half of a channel. With `:poiseuille` and `:log_law` and walls also along the transverse direction
+# (duct), the profile is the product of the two 1D profiles. The fields:
 #
-# - `cou`: linear profile between the wall velocities `bcvel` (plane Couette);
-# - `poi`, `hcp`: Poiseuille with bulk velocity `velf` (if forced) or 1;
-# - `tbl`: tanh boundary layer of unit thickness, with noise;
-# - `iop`: Poiseuille of bulk velocity $\tfrac12|U_1 + U_2|$ (the wall velocities), shifted to zero
-#   mean;
-# - `zer`, `uni`: zero, uniform;
-# - `log`, `hcl`: turbulent mean profile with noise;
-# - `tgv`: 3D Taylor-Green vortex, $u = \sin x \cos y \cos z$, $v = -\cos x \sin y \cos z$, with
-#   coordinates scaled by $2\pi/l$;
-# - `tgv-2d-x|y|z`: 2D Taylor-Green vortex in the plane normal to the given direction, with its
-#   pressure $p = -\tfrac14(\cos 2x_a + \cos 2x_b)$; here the coordinates are not rescaled, so the
-#   period is $2\pi$;
-# - `ant`: the triperiodic flow of Antuono (2020), with $p = -\tfrac12|\mathbf u|^2$;
-# - `pdc`, `hdc`: Poiseuille driven by the pressure gradient `bforce`. In the laminar case the bulk
-#   velocity is $U_b = b\,h^2/(3\nu)$, $h$ the half height; with `is_wallturb`,
+# - `:couette`: linear profile between the two wall velocities;
+# - `:poiseuille`: Poiseuille with the prescribed `bulk_velocity`, or 1;
+# - `:boundary_layer`: tanh boundary layer of unit thickness, with noise;
+# - `:poiseuille_shifted`: Poiseuille of bulk velocity $\tfrac12|U_1 + U_2|$ (the wall velocities),
+#   shifted to zero mean;
+# - `:rest`, `:uniform`: zero, uniform;
+# - `:log_law`: turbulent mean profile with noise;
+# - `:taylor_green`: 3D Taylor-Green vortex, $u = \sin x \cos y \cos z$, $v = -\cos x \sin y \cos z$,
+#   with coordinates scaled by $2\pi/l$;
+# - `:taylor_green_2d`: 2D Taylor-Green vortex in the plane normal to `along`, with its pressure
+#   $p = -\tfrac14(\cos 2x_a + \cos 2x_b)$; here the coordinates are not rescaled, so the period
+#   is $2\pi$;
+# - `:antuono`: the triperiodic flow of Antuono (2020), with $p = -\tfrac12|\mathbf u|^2$;
+# - `:pressure_driven`: Poiseuille driven by the pressure gradient `body_force`. In the laminar case
+#   the bulk velocity is $U_b = b\,h^2/(3\nu)$, $h$ the half height; with `perturb`,
 #   $u_\tau = \sqrt{b h}$, $Re_\tau = u_\tau h/\nu$ and $U_b$ from the inverse of the
 #   $Re_\tau(Re_b)$ estimate above.
 #
 # Each component is evaluated at its own face: $x$ at the faces for $u$ and at the centres for
-# $v$ and $w$, and so on. With `is_wallturb` the two cross-stream components are replaced by a
+# $v$ and $w$, and so on. With `perturb` the two cross-stream components are replaced by a
 # Taylor-Green pair of amplitude $U_b$ and the pressure is set to zero. Noise has amplitude 0.05, with a fixed seed per component; `is_mean`
 # rescales the streamwise component to the bulk velocity, with the volumes of its own faces.
 function init_velocity!(u, v, w, p, prm, g)
-    n, lo, dl, l, visc = g.n, g.lo, g.dl, prm.l, prm.visc
+    n, lo, dl, l, visc = g.n, g.lo, g.dl, prm.L, prm.ν
     rg = ntuple(d -> 1:n[d], 3)
-    cbcvel, bcvel = prm.cbcvel, prm.bcvel
+    ubc, ubcv = prm.ubc, prm.ubc_val
     U, V, W, P = (zeros(n .+ 2) for _ in 1:4)
-    ini = prm.inivel
-    ids = 1
-    if length(ini) == 5 && ini[4] == '-' && ini[1:3] ∉ ("tgv", "ant") && ini[5] in "xyz"
-        ids = findfirst(ini[5], "xyz"); ini = ini[1:3]
-    end
+    ini, half = prm.init, prm.half
+    ids = prm.along
     idt, idn = ids == 1 ? (2, 3) : ids == 2 ? (1, 3) : (2, 1)
     us, ut, un = ids == 1 ? (U, V, W) : ids == 2 ? (V, U, W) : (W, V, U)
     xc(d, i) = (i + lo[d] - 1 - 0.5)*dl[d]
@@ -152,36 +147,36 @@ function init_velocity!(u, v, w, p, prm, g)
     rn = idn == 3 ? g.zc[1:n[3]+2] : [xc(idn, i) for i in 0:n[idn]+1]
     rt = [xc(idt, j) for j in 0:n[idt]+1]
     u1d_t = ones(n[idt])
-    lprof = ini in ("hcp", "hcl", "hdc") ? 2*l[idn] : l[idn]
-    is_duct = ini in ("poi", "log") && cbcvel[1, idt, ids] == cbcvel[2, idt, ids] == 'D'
+    lprof = half ? 2*l[idn] : l[idn]
+    is_duct = ini in (:poiseuille, :log_law) && !half && ubc[1, idt, ids] == ubc[2, idt, ids] == 'D'
     is_noise = is_mean = false
     uref = 1.0
-    ubulk = prm.is_forced[ids] ? prm.velf[ids] : uref
+    ubulk = prm.bulk[ids] ? prm.bulk_velocity[ids] : uref
     nn = n[idn]
-    if ini == "cou"
+    if ini === :couette
         u1d_n = couette(rn ./ lprof, nn, 1.0) .+ 0.5
-        u1d_n = @. bcvel[1, idn, ids]*u1d_n + bcvel[2, idn, ids]*(1 - u1d_n)
-        uref = abs(bcvel[2, idn, ids] - bcvel[1, idn, ids])
-    elseif ini in ("poi", "hcp")
+        u1d_n = @. ubcv[1, idn, ids]*u1d_n + ubcv[2, idn, ids]*(1 - u1d_n)
+        uref = abs(ubcv[2, idn, ids] - ubcv[1, idn, ids])
+    elseif ini === :poiseuille
         u1d_n = poiseuille(rn ./ lprof, nn, ubulk)
         is_duct && (u1d_t = poiseuille(rt ./ l[idt], n[idt], 1.0))
         is_mean = true
-    elseif ini == "tbl"
+    elseif ini === :boundary_layer
         u1d_n = boundary_layer(rn, nn, 1.0, visc, uref)
         is_noise = true
-    elseif ini == "iop"
-        ubulk = 0.5*abs(bcvel[1, idn, ids] + bcvel[2, idn, ids])
+    elseif ini === :poiseuille_shifted
+        ubulk = 0.5*abs(ubcv[1, idn, ids] + ubcv[2, idn, ids])
         u1d_n = poiseuille(rn ./ lprof, nn, ubulk)
         is_mean = true
-    elseif ini == "zer"
+    elseif ini === :rest
         u1d_n = zeros(nn)
-    elseif ini == "uni"
+    elseif ini === :uniform
         u1d_n = fill(uref, nn)
-    elseif ini in ("log", "hcl")
+    elseif ini === :log_law
         u1d_n = log_profile(rn ./ lprof, nn, ubulk*lprof/visc)
         is_duct && (u1d_t = log_profile(rt ./ l[idt], n[idt], ubulk*l[idt]/visc))
         is_noise = is_mean = true
-    elseif ini == "tgv"
+    elseif ini === :taylor_green
         @foreach rg begin
             z = g.zc[k+1]/l[3]*2*pi
             yc = xc(2, j)/l[2]*2*pi; yf = xf(2, j)/l[2]*2*pi
@@ -189,8 +184,8 @@ function init_velocity!(u, v, w, p, prm, g)
             U[i+1, j+1, k+1] =  csin(x_f)*ccos(yc)*ccos(z)*uref
             V[i+1, j+1, k+1] = -ccos(x_c)*csin(yf)*ccos(z)*uref
         end
-    elseif ini in ("tgv-2d-x", "tgv-2d-y", "tgv-2d-z")
-        ih = findfirst(ini[end], "xyz"); ia = mod(ih, 3) + 1; ib = mod(ih + 1, 3) + 1
+    elseif ini === :taylor_green_2d
+        ih = prm.along; ia = mod(ih, 3) + 1; ib = mod(ih + 1, 3) + 1
         @foreach rg begin
             c = (xc(1, i), xc(2, j), g.zc[k+1]); f = (xf(1, i), xf(2, j), g.zf[k+1])
             vel = zeros(3)
@@ -199,7 +194,7 @@ function init_velocity!(u, v, w, p, prm, g)
             U[i+1, j+1, k+1], V[i+1, j+1, k+1], W[i+1, j+1, k+1] = vel
             P[i+1, j+1, k+1] = -(ccos(2*c[ia]) + ccos(2*c[ib]))/4*uref^2
         end
-    elseif ini == "ant"                       # Antuono, JFM 890, A23 (2020)
+    elseif ini === :antuono                   # Antuono, JFM 890, A23 (2020)
         a = Float64(4f0*sqrt(2f0)/3f0/sqrt(3f0))
         sh = 0.5*pi
         @foreach rg begin
@@ -212,22 +207,22 @@ function init_velocity!(u, v, w, p, prm, g)
             U[i+1, j+1, k+1], V[i+1, j+1, k+1], W[i+1, j+1, k+1] = uu, vv, ww
             P[i+1, j+1, k+1] = -(uu^2 + vv^2 + ww^2)/2
         end
-    elseif ini in ("pdc", "hdc")
+    elseif ini === :pressure_driven
         lref = lprof/2
-        if prm.is_wallturb
-            uref = cpow(prm.bforce[ids]*lref, 0.5f0)
+        if prm.perturb
+            uref = cpow(prm.body_force[ids]*lref, 0.5f0)
             retau = uref*lref/visc
             reb = cpow(retau/Float64(0.09f0), 1f0/0.88f0)
             ubulk = reb*visc/(2*lref)
         else
-            ubulk = prm.bforce[ids]*lref^2/(3*visc)
+            ubulk = prm.body_force[ids]*lref^2/(3*visc)
         end
         u1d_n = poiseuille(rn ./ lprof, nn, ubulk)
         is_mean = true
     else
-        error("invalid name for the initial velocity field: '$(prm.inivel)'")
+        error("unknown initial velocity field :$ini")
     end
-    if !(ini[1:3] in ("tgv", "ant"))
+    if ini ∉ (:taylor_green, :taylor_green_2d, :antuono)
         @foreach rg begin
             ii = (i, j, k)
             us[i+1, j+1, k+1] = u1d_t[ii[idt]]*u1d_n[ii[idn]]
@@ -242,9 +237,9 @@ function init_velocity!(u, v, w, p, prm, g)
     if is_mean
         dz = ids == 3 ? g.dzc : g.dzf
         set_mean!(int(us), dz ./ l[3] .* (dl[1]/l[1]) .* (dl[2]/l[2]), ubulk, g.comm)
-        ini == "iop" && (int(us) .-= ubulk)
+        ini === :poiseuille_shifted && (int(us) .-= ubulk)
     end
-    if prm.is_wallturb                        # Taylor-Green pair for the cross-stream components
+    if prm.perturb                            # Taylor-Green pair for the cross-stream components
         L = l[idn]
         dn = idn == 3 ? g.dzc[1:n[3]+2] : fill(dl[idn], n[idn] + 2)
         rfn = @. (rn/L + 0.5*dn/L)*2*pi
@@ -267,9 +262,9 @@ end
 # ## Scalars
 #
 # One-dimensional profiles along $z$. The reference value is the mean of the two $z$ boundary
-# values, or the target `scalf` of a forced scalar. `cou` is linear between the lower and upper
-# boundary values, `tbl` the tanh boundary layer with the diffusivity in place of $\nu$ (with
-# noise), `dhc` (differentially heated cavity) linear in $x$ between the two $x$ boundary values.
+# values, or the prescribed `mean`. `:linear` is linear between the lower and upper boundary
+# values, `:boundary_layer` the tanh boundary layer with the diffusivity in place of $\nu$ (with
+# noise), `:linear_x` linear in $x$ between the two $x$ boundary values (heated cavity).
 function init_scalar!(s, ini, bc, alpha, is_forced, scalf, g)
     n, lo, dl, l = g.n, g.lo, g.dl, g.l
     rg = ntuple(d -> 1:n[d], 3)
@@ -278,23 +273,23 @@ function init_scalar!(s, ini, bc, alpha, is_forced, scalf, g)
     is_forced && (sref = scalf)
     zl = g.zc[1:n[3]+2]
     is_noise = false
-    s1d = if ini == "zer" || ini == "dhc"
+    s1d = if ini === :zero || ini === :linear_x
         zeros(n[3])
-    elseif ini == "uni"
+    elseif ini === :uniform
         fill(sref, n[3])
-    elseif ini == "cou"
+    elseif ini === :linear
         q = couette(zl ./ l[3], n[3], 1.0) .+ 0.5
         @. bc[1, 3]*q + bc[2, 3]*(1 - q)
-    elseif ini == "tbl"
+    elseif ini === :boundary_layer
         is_noise = true
         boundary_layer(zl, n[3], 1.0, alpha, 1.0)
     else
-        error("invalid name for the initial scalar field: '$ini'")
+        error("unknown initial tracer field :$ini")
     end
     @foreach rg begin
         S[i+1, j+1, k+1] = s1d[k]
     end
-    if ini == "dhc"
+    if ini === :linear_x
         @foreach rg begin
             xx = (i + lo[1] - 1 - 0.5)*dl[1]/l[1]
             S[i+1, j+1, k+1] = (1 - xx)*bc[1, 1] + xx*bc[2, 1]

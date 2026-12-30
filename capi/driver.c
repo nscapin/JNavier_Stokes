@@ -1,5 +1,5 @@
 /* Runs a case from C and computes the kinetic energy from the fields in place.
-   mpirun -n <np> ./driver input.nml */
+   mpirun -n <np> ./driver tgv2d.jl */
 #include <stdio.h>
 #include <mpi.h>
 #include "jns.h"
@@ -9,7 +9,7 @@ int main(int argc, char **argv)
   MPI_Init(&argc, &argv);
   int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  if (jns_init(argc > 1 ? argv[1] : "input.nml", MPI_Comm_c2f(MPI_COMM_WORLD)))
+  if (jns_init(argc > 1 ? argv[1] : "tgv2d.jl", MPI_Comm_c2f(MPI_COMM_WORLD)))
     MPI_Abort(MPI_COMM_WORLD, 1);
   int done = 0;
   while (!done) {

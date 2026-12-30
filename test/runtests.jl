@@ -1,14 +1,15 @@
 # julia --project test/runtests.jl [options] [case ...]
-#   runs cases/<case> (default: all) in test/runs/<case>, then its check.jl; exit code 1 if any check fails
+#   runs examples/<case>/<case>.jl in test/runs/<case>, then its check.jl; exit code 1 if any check fails
+#   (default: every example that has a check.jl)
 #   --regen          rewrite the ref.txt of the regression checks
 #   --check-only     skip the runs, check the existing outputs
 #   --cores 0-3      cores for mpirun (default 0-3)
-#   --report <case>  pack input, check, log, source and environment of a run into test/reports/ for a bug report
+#   --report <case>  pack case script, check, log, source and environment of a run into test/reports/ for a bug report
 using Printf, Dates
 include("Checks.jl"); using .Checks
 
 const ROOT = dirname(@__DIR__)
-const CASES = joinpath(ROOT, "cases")
+const CASES = joinpath(ROOT, "examples")
 const RUNS = joinpath(@__DIR__, "runs")
 
 function opts(args)
@@ -42,8 +43,7 @@ function simulate(case, np, cores)
     for f in readdir(joinpath(CASES, case))
         f in ("check.jl", "ref.txt") || cp(joinpath(CASES, case, f), joinpath(dir, f))
     end
-    script = isfile(joinpath(dir, "run.jl")) ? "run.jl" : joinpath(ROOT, "bin", "jns.jl")
-    cmd = `/usr/bin/mpirun --oversubscribe --cpu-set $cores --bind-to core -n $np $(Base.julia_cmd()) --project=$ROOT $script`
+    cmd = `/usr/bin/mpirun --oversubscribe --cpu-set $cores --bind-to core -n $np $(Base.julia_cmd()) --project=$ROOT $case.jl`
     t = time()
     ok = success(pipeline(Cmd(addenv(cmd, "PATH" => "/usr/bin:" * ENV["PATH"]); dir); stdout = joinpath(dir, "log"), stderr = joinpath(dir, "log")))
     ok, time() - t

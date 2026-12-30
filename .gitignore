@@ -35,3 +35,4 @@ test/runs/
 test/reports/
 capi/libjns.so
 capi/driver
+examples/*/Manifest.toml

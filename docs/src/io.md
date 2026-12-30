@@ -120,7 +120,7 @@ end
 
 ## Latest checkpoint and text logs
 
-When checkpoints have numbered names (by step, or rotating over `nsaves_max` slots),
+When checkpoints have numbered names (by step, or rotating over the `keep` slots of `checkpoint`),
 `fld_<name>.bin` is a symlink to the latest complete set, which is what a restart reads. The link is
 created under a temporary name and moved over the old one, so a run killed at that moment never
 leaves a missing or dangling `fld_<name>.bin`. If the file system does not allow symlinks, a warning

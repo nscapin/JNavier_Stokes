@@ -10,7 +10,7 @@
 #
 # | hook                              | when, and what for                                                     |
 # |:----------------------------------|:-----------------------------------------------------------------------|
-# | `setup!(c, sim)`                  | after the core setup: read its own input (`param(sim.nml, ...)`), allocate |
+# | `setup!(c, sim)`                  | after the core setup: allocate, using the grid                         |
 # | `check(c, sim)`                   | input errors, returned as a vector of messages                         |
 # | `initial!(c, sim)`                | initial condition of a new run                                         |
 # | `io_fields(c)`                    | fields saved in and loaded from checkpoints, `name => array`           |
@@ -43,3 +43,25 @@ step_end!(c::Component, sim) = nothing
 log_step!(c::Component, sim) = nothing
 max_diffusivity(c::Component) = 0.0
 finalize!(c::Component, sim) = nothing
+
+# ## Events
+#
+# As in Basilisk, an event is a function of the `Sim` run at given steps or times: every `every`
+# steps, or every `period` of simulated time (then also at the start of a new run). An event is a
+# component whose `output!` hook runs the function when it is due, so events run after each step,
+# in the order in which they were added, after the other components.
+struct Event <: Component
+    f::Function; every::Int; period::Float64
+end
+
+"""
+    event(f, sim; every = 0, period = 0.0)
+
+Runs `f(sim)` every `every` steps or every `period` of simulated time.
+"""
+event(f, sim; every = 0, period = 0.0) = (push!(sim.comps, Event(f, every, period)); sim)
+
+function output!(e::Event, sim, t0, t1, start)
+    output_due(sim.istep, e.every, e.period, t0, t1; start, restart = sim.prm.restart) && e.f(sim)
+    nothing
+end

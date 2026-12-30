@@ -1,11 +1,11 @@
 # Transported scalars
 
-`nscal` passive or active scalars $s$, cell centred, read from the `&scalar` group of the input.
+Passive or active scalars $s$, cell centred, one per `Tracer` given to `Sim` (see `setup.jl`).
 Each obeys
 $$ \frac{\partial s}{\partial t} + \nabla\cdot(\mathbf u s) = \alpha \nabla^2 s + Q + f(t), $$
-with diffusivity $\alpha$ (`alphai` is its inverse), a constant source $Q$ (`ssource`) and, for a
-forced scalar, a uniform $f$ that keeps the volume average at `scalf`. With
-`is_boussinesq_buoyancy` the first scalar drives the flow through the Boussinesq body force
+with diffusivity $\alpha$ (`κ`), a constant source $Q$ (`source`) and, for a tracer with a
+prescribed `mean`, a uniform $f$ that keeps the volume average at that value. With
+`boussinesq = β` the first scalar drives the flow through the Boussinesq body force
 $-\beta\,\mathbf g\, s_1$ in the momentum equation.
 
 The scalars are a component: the core solver calls the hooks below at fixed points of the run
@@ -17,7 +17,7 @@ diffusion), its parameters, the forcing of the current substage `f` and its Helm
 ```julia
 mutable struct Scalar
     val::Any; ds::Any; dso::Any; dsd::Any
-    alpha::Float64; ini::String
+    alpha::Float64; ini::Symbol
     bc::BC
     source::Float64; is_forced::Bool; scalf::Float64
     f::Float64
@@ -29,40 +29,30 @@ end
 
 ```julia
 Base.@kwdef mutable struct Scalars <: Component
+    tracers::Vector{Tracer} = Tracer[]
+    boussinesq::Union{Nothing,Float64} = nothing
     s::Vector{Scalar} = Scalar[]
-    beta::Float64 = 0.0
-    is_boussinesq_buoyancy::Bool = false
     fs::Vector{Float64} = Float64[]
 end
 ```
 
 ## Setup and checks
 
-Arrays of the namelist with one entry per scalar; the boundary conditions `cbcscal`, `bcscal`
-have the layout of `cbcvel` (side $0:1$, direction, scalar). With implicit diffusion each
-scalar gets its own Helmholtz solver, cell centred in all three directions.
+The boundary conditions of a tracer become arrays indexed by side and direction (`scalar_bc`).
+With implicit diffusion each scalar gets its own Helmholtz solver, cell centred in all three
+directions.
 
 ```julia
 function setup!(c::Scalars, sim)
-    prm, nml, g = sim.prm, sim.nml, sim.g
-    ns = prm.nscal
-    get(k, v, lb...) = param(nml, "scalar", k, v, lb...)
-    alphai = get("alphai", fill(1000.0, ns))
-    iniscal = get("iniscal", fill("zer", ns))
-    cbc = get("cbcscal", fill('P', 2, 3, ns), (0, 1, 1))
-    bc = get("bcscal", zeros(2, 3, ns), (0, 1, 1))
-    ssource = get("ssource", zeros(ns))
-    sforced = get("is_sforced", fill(false, ns))
-    scalf = get("scalf", zeros(ns))
-    c.beta = get("beta", 0.0)
-    c.is_boussinesq_buoyancy = get("is_boussinesq_buoyancy", false)
+    g, imp = sim.g, sim.prm.implicit
     sz = g.n .+ 2
-    imp = prm.is_impdiff
-    c.s = [Scalar(@zeros(sz...), @zeros(sz...), @zeros(sz...), imp ? @zeros(sz...) : nothing,
-                  alphai[i]^(-1), iniscal[i], BC(cbc[:, :, i], bc[:, :, i]), ssource[i], sforced[i], scalf[i], 0.0,
-                  imp ? Solver(sim.pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, cbc[:, :, i], bc[:, :, i], ('c', 'c', 'c')) : nothing)
-           for i in 1:ns]
-    c.fs = zeros(ns)
+    c.s = map(c.tracers) do t
+        cbc, bc = scalar_bc(t.bc)
+        Scalar(@zeros(sz...), @zeros(sz...), @zeros(sz...), imp ? @zeros(sz...) : nothing,
+               t.κ, t.init, BC(cbc, bc), t.source, t.mean !== nothing, something(t.mean, 0.0), 0.0,
+               imp ? Solver(sim.pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, cbc, bc, ('c', 'c', 'c')) : nothing)
+    end
+    c.fs = zeros(length(c.s))
 end
 ```
 
@@ -74,17 +64,17 @@ periodic scalars there.
 function check(c::Scalars, sim)
     prm = sim.prm
     err = String[]
-    c.is_boussinesq_buoyancy && isempty(c.s) && push!(err, "`is_boussinesq_buoyancy = T` requires `nscal > 0`.")
+    c.boussinesq === nothing || !isempty(c.s) || push!(err, "boussinesq needs at least one tracer.")
     for s in c.s, d in 1:3
-        all((s.bc.type[:, d] .== 'P') .== (prm.cbcpre[:, d] .== 'P')) ||
-            push!(err, "velocity and scalar periodic BCs must match pressure BCs in every direction.")
+        all((s.bc.type[:, d] .== 'P') .== (prm.pbc[:, d] .== 'P')) ||
+            push!(err, "tracers must be periodic in the same directions as the flow.")
     end
-    if prm.is_impdiff && !prm.is_impdiff_1d
+    if prm.implicit && !prm.implicit_z
         all(s.bc.type[1, d]*s.bc.type[2, d] in ("PP", "ND", "DN", "NN", "DD") for s in c.s, d in 1:2) ||
-            push!(err, "scalar BCs along x or y not valid.")
+            push!(err, "tracer boundary conditions along x or y not valid.")
     end
-    prm.ng[3] == 1 && prm.cbcpre[1, 3]*prm.cbcpre[2, 3] == "PP" && !all(s.bc.type[i, 3] == 'P' for s in c.s, i in 1:2) &&
-        push!(err, "unsupported one-point Z configuration; use periodic BCs for all fields.")
+    prm.n[3] == 1 && prm.pbc[1, 3]*prm.pbc[2, 3] == "PP" && !all(s.bc.type[i, 3] == 'P' for s in c.s, i in 1:2) &&
+        push!(err, "unsupported one-cell z direction; make z periodic for all fields.")
     unique(err)
 end
 ```
@@ -109,7 +99,7 @@ where $R$ is advection plus the explicit diffusion and $D$ the diffusion treated
 (zero in the explicit scheme). The forcing is the bulk-mean correction
 $f = s_\text{target} - \langle s^* \rangle$. With implicit diffusion, half of $D$ is removed and
 $(1 - \tfrac12\alpha(\gamma + \rho)\Delta t\,\nabla^2) s = s^*$ is solved (Crank-Nicolson; along
-$z$ only with `is_impdiff_1d`).
+$z$ only with `implicit = :z`).
 
 ```julia
 function substep!(c::Scalars, sim, irk)
@@ -119,7 +109,7 @@ function substep!(c::Scalars, sim, irk)
     f1, f2 = c1*dt, c2*dt
     f12 = f1 + f2
     dts = (c1 + c2)*dt
-    imp, oned = prm.is_impdiff, prm.is_impdiff_1d
+    imp, oned = prm.implicit, prm.implicit_z
     mode = !imp ? Val(:exp) : oned ? Val(:imp1d) : Val(:imp)
     ri = interior(g)
     m = Metric(g)
@@ -141,8 +131,8 @@ Body force for the momentum update: the first scalar, the gravity vector and $\b
 
 ```julia
 function buoyancy(c::Scalars, sim)
-    c.is_boussinesq_buoyancy || return nothing
-    (c.s[1].val, sim.prm.gacc, c.beta)
+    c.boussinesq === nothing && return nothing
+    (c.s[1].val, sim.prm.gravity, c.boussinesq)
 end
 
 # forcing per unit time over the step

@@ -24,11 +24,11 @@ import PencilArrays: transpose!
 @init_parallel_stencil(Threads, Float64, 3, inbounds = true)
 ```
 
-The files in the order of their dependencies: input and loop macros first, then grid, solvers and
+The files in the order of their dependencies: setup and loop macros first, then grid, solvers and
 kernels, the components, and last the `Sim` object that ties them together and its C interface.
 
 ```julia
-include("input.jl")
+include("setup.jl")
 include("stencil.jl")
 include("bc.jl")
 include("utils.jl")
@@ -45,8 +45,9 @@ include("input_checks.jl")
 include("sim.jl")
 include("capi.jl")
 
-export Sim, run!, run_case, step!, start!, advance!, finish!, Component, BC, boundary!, Output, Profile, Slice, Field3d, Scalars, param
-export @foreach, @foreach_dimension, @foreach_face, foreach_boundary, interior
+export Sim, run!, run_case, step!, start!, advance!, finish!, event, Component, BC, boundary!, Output, Profile, Slice, Field3d
+export Tracer, periodic, wall, slip, outflow, side, dirichlet, neumann
+export @foreach, @foreach_dimension, @foreach_face, foreach_boundary, interior, dim_x, dim_y, dim_z, e_x, e_y, e_z
 
 end
 ```

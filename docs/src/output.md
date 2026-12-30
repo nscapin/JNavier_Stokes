@@ -1,7 +1,7 @@
 # Field outputs
 
-Three kinds of output, each written when its own interval (`iout1d`, `iout2d`, `iout3d`, in steps)
-or period (`tout1d`, `tout2d`, `tout3d`, in time) of the input is due:
+Three kinds of output, each written when its own interval in steps (`profiles_every`,
+`slices_every`, `fields_every`) or period in time (`profiles_period`, ...) is due; zero means never:
 
 - profiles: plane averages along one direction, text files `<name>_fld_<step>.out` with two columns
   (coordinate, average);
@@ -36,8 +36,8 @@ struct Field3d        # structured subset lo:nskip:hi of a field (out3d); hi com
 end
 ```
 
-The output component. With `defaults = false` the lists start empty and only the entries added by
-the case are written.
+The output component, e.g. `Output(profiles_every = 100, fields_period = 0.5)`. With
+`defaults = false` the lists start empty and only the entries added by the case are written.
 
 ```julia
 Base.@kwdef mutable struct Output <: Component
@@ -45,6 +45,9 @@ Base.@kwdef mutable struct Output <: Component
     slices::Vector{Slice} = Slice[]
     volumes::Vector{Field3d} = Field3d[]
     defaults::Bool = true
+    profiles_every::Int = 0; profiles_period::Float64 = 0.0
+    slices_every::Int = 0; slices_period::Float64 = 0.0
+    fields_every::Int = 0; fields_period::Float64 = 0.0
 end
 ```
 
@@ -87,20 +90,20 @@ function output!(c::Output, sim, t0, t1, start)
     prm, g, dd = sim.prm, sim.g, sim.datadir
     due(i, t) = output_due(sim.istep, i, t, t0, t1; start, restart = prm.restart)
     num = @sprintf("%07d", sim.istep)
-    if due(prm.iout1d, prm.tout1d)
+    if due(c.profiles_every, c.profiles_period)
         for o in c.profiles
             write_profile(joinpath(dd, "$(o.name)_fld_$num.out"), o.get(sim), g, o.idir, o.z == :c ? g.zc_glob : g.zf_glob,
                   o.dz == :f ? g.dzf : g.dzc)
         end
     end
-    if due(prm.iout2d, prm.tout2d)
+    if due(c.slices_every, c.slices_period)
         for o in c.slices
             lo_out = ntuple(d -> d == o.inorm ? o.islice(g.ng) : 1, 3)
             hi_out = ntuple(d -> d == o.inorm ? o.islice(g.ng) : g.ng[d], 3)
             log_output(dd, "$(o.name)_fld_$num.bin", o.log, o.var, o.get(sim), g, lo_out, hi_out, (1, 1, 1), sim)
         end
     end
-    if due(prm.iout3d, prm.tout3d)
+    if due(c.fields_every, c.fields_period)
         for o in c.volumes
             log_output(dd, "$(o.name)_fld_$num.bin", o.log, o.var, o.get(sim), g, o.lo, o.hi(g.ng), o.nskip, sim)
         end

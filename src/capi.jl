@@ -6,13 +6,14 @@
 #
 # | C function                  | does                                                     |
 # |:----------------------------|:---------------------------------------------------------|
-# | `jns_init(namelist, fcomm)` | reads the namelist, sets up the run, initial condition    |
+# | `jns_init(setup, fcomm)`    | runs the setup file, initial condition                   |
 # | `jns_step()`                | one time step; 1 when the run is over, -1 on error        |
 # | `jns_time()`, `jns_istep()` | current time and step                                    |
 # | `jns_field(name, n)`        | pointer to the local array `name`, dimensions into `n`    |
 # | `jns_finalize()`            | final outputs, releases the run                          |
 #
-# `fcomm` is the Fortran handle of the communicator (`MPI_Comm_c2f` in C), or -1 for
+# `setup` is a Julia file whose last value is a `Sim`: a case script without its `run!(sim)` (see
+# `capi/tgv2d.jl`). `fcomm` is the Fortran handle of the communicator (`MPI_Comm_c2f` in C), or -1 for
 # `MPI_COMM_WORLD`. Fields are `u`, `v`, `w`, `p` and the scalars `s_001`, `s_002`, ...; each is a
 # column-major array of `n[0] x n[1] x n[2]` doubles that includes one ghost layer on each side, so
 # that the interior point $(i, j, k)$ of this task, counted from 1, is at `(i + n[0]*(j + n[1]*k))`.
@@ -24,7 +25,7 @@
 module CAPI
 
 using MPI
-using ..JNavierStokes: Sim, start!, advance!, finish!, io_vars
+using ..JNavierStokes: Sim, COMM, start!, advance!, finish!, io_vars
 import ..JNavierStokes: finalize_global_grid
 
 # The C functions take no handle, so the run lives in a module-level reference: one run at a time per
@@ -62,13 +63,20 @@ comm_from_fortran(f) = f < 0 ? MPI.COMM_WORLD :
 
 # ## The functions called from C
 #
-# `c_init` builds the `Sim` on the given communicator and runs `start!` (initial condition or
-# checkpoint, startup outputs). Returns 0, or 1 on error.
+# `c_init` runs the setup file in a module of its own, with the given communicator as the default of
+# `Sim`, and runs `start!` (initial condition or checkpoint, startup outputs). Returns 0, or 1 on
+# error.
 
-function c_init(namelist::Cstring, fcomm::Cint)::Cint
+function c_init(setup::Cstring, fcomm::Cint)::Cint
     guarded(1) do
         attach_mpi()
-        sim = Sim(unsafe_string(namelist); comm = comm_from_fortran(fcomm))
+        COMM[] = comm_from_fortran(fcomm)
+        sim = try
+            Base.include(Module(:Setup), unsafe_string(setup))
+        finally
+            COMM[] = nothing
+        end
+        sim isa Sim || error("the setup file must end with a Sim, not $(typeof(sim))")
         start!(sim)
         SIM[] = sim
         Cint(0)

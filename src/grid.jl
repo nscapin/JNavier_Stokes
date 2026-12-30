@@ -9,7 +9,7 @@
 # All arrays carry one ghost layer on each side: the grid indices $0, \dots, n+1$ are stored at
 # the array indices $1, \dots, n+2$, so the grid point $k$ sits at `z[k+1]` (the offset `o` below).
 #
-# The domain is split among the MPI tasks in pencils: the direction `ipencil_axis` is not split,
+# The domain is split among the MPI tasks in pencils: the direction `pencil` is not split,
 # the other two are split over a 2D processor grid. This file builds the $z$ grid, chooses the
 # processor grid, assembles the `Grid` struct with the global and local metric arrays, and writes
 # the grid files.
@@ -20,25 +20,25 @@ ctanh(x::Float64) = ccall((:tanh, "libm.so.6"), Float64, (Float64,), x)
 # ## Stretching functions
 #
 # `stretched_point` maps a uniform coordinate $z_0 = k/n \in [0, 1]$ to the stretched face
-# position, with stretching parameter $a$ (`gr` in the input; $a \le \epsilon$ means uniform).
-# All variants are hyperbolic tangents:
+# position, with stretching factor $a$ (`stretch = (kind, a)` in the setup; $a \le \epsilon$ means
+# uniform). All variants are hyperbolic tangents:
 #
-# - `gtype = 1`: $z = \tfrac12\left(1 + \tanh((z_0 - \tfrac12)a)/\tanh(a/2)\right)$, fine at both walls;
-# - `gtype = 2`: $z = 1 + \tanh((z_0 - 1)a)/\tanh a$, fine at the lower wall $z = 0$;
-# - `gtype = 3`: the mirror image of 2, fine at the upper wall $z = 1$;
-# - `gtype = 4`: two half tanh profiles, fine at the centre $z = \tfrac12$ and coarse at the walls.
-function stretched_point(gtype, a, z0)
+# - `:walls`: $z = \tfrac12\left(1 + \tanh((z_0 - \tfrac12)a)/\tanh(a/2)\right)$, fine at both walls;
+# - `:bottom`: $z = 1 + \tanh((z_0 - 1)a)/\tanh a$, fine at the lower wall $z = 0$;
+# - `:top`: the mirror image of `:bottom`, fine at the upper wall $z = 1$;
+# - `:centre`: two half tanh profiles, fine at the centre $z = \tfrac12$ and coarse at the walls.
+function stretched_point(kind, a, z0)
     a > eps() || return z0
-    gtype == 2 && return 1.0*(1 + ctanh((z0 - 1)*a)/ctanh(a))
-    gtype == 3 && return 1 - (1 + ctanh((1 - z0 - 1)*a)/ctanh(a))
-    if gtype == 4
+    kind === :bottom && return 1.0*(1 + ctanh((z0 - 1)*a)/ctanh(a))
+    kind === :top && return 1 - (1 + ctanh((1 - z0 - 1)*a)/ctanh(a))
+    if kind === :centre
         return z0 <= 0.5 ? 0.5*(1 - 1 + ctanh(2a*(z0 - 0))/ctanh(a)) :
                            0.5*(1 + 1 + ctanh(2a*(z0 - 1))/ctanh(a))
     end
     0.5*(1 + ctanh((z0 - 0.5)*a)/ctanh(a/2))
 end
 
-# Channel grid of Pirozzoli & Orlandi, JCP 439 (2021), clustered at both walls. With
+# `:natural`: the channel grid of Pirozzoli & Orlandi, JCP 439 (2021), clustered at both walls. With
 # $k$ the distance in cells from the nearest wall,
 # $$ z(k) \propto \frac{1}{1 + (k/k_b)^2}\left(\Delta y^+ k + \left(\tfrac34 \alpha c_\eta k\right)^{4/3} (k/k_b)^2\right), $$
 # which gives a uniform wall spacing $\Delta y^+$ near the wall and a spacing proportional to the
@@ -61,13 +61,14 @@ end
 # $$ \Delta z^c_k = \tfrac12(\Delta z^f_k + \Delta z^f_{k+1}), $$
 # and the coordinates are rebuilt from the widths starting at $z^f_0 = 0$, so that the ghost
 # points are consistent with the ghost widths. In the uniform case all widths are $l_z/n$.
-function grid_spacing(gtype, n, gr, lz, is_periodic, natural = false)
+function grid_spacing(kind, n, a, lz, is_periodic)
     o = 1                                   # z(k) -> z[k+o]
+    natural = kind === :natural
     zf = zeros(n + 2); zc = zeros(n + 2); dzf = zeros(n + 2); dzc = zeros(n + 2)
     for k in 1:n
-        zf[k+o] = (natural ? stretched_point_natural(k, n) : stretched_point(gtype, gr, k/n))*lz
+        zf[k+o] = (natural ? stretched_point_natural(k, n) : stretched_point(kind, a, k/n))*lz
     end
-    if abs(gr) < eps() && !natural
+    if abs(a) < eps() && !natural
         dzf .= lz/n; dzc .= lz/n
     else
         for k in 1:n
@@ -119,7 +120,7 @@ end
 # ## Processor grid
 #
 # `dims` are the numbers of tasks along the two decomposed directions `ipt`. With
-# `dims = (0, 0)` in the input the grid is chosen here: among the factorisations
+# `ranks = (0, 0)` in the setup the grid is chosen here: among the factorisations
 # $n_p = a\,b$ with $a$ dividing `ng[ipt[1]]` and $b$ dividing `ng[ipt[2]]`, the one with the
 # smallest $|a - b|$, ties going to $a < b$. A grid with a single point in some direction is
 # a 2D case, and the tasks are all put along one of the other directions.
@@ -147,23 +148,23 @@ end
 # is the 2D Cartesian sub-communicator of the decomposed directions, used for the pencil
 # transposes of the Poisson and Helmholtz solvers.
 function Grid(prm, comm = MPI.COMM_WORLD)
-    ng = prm.ng
-    ipa = prm.ipencil_axis
+    ng = prm.n
+    ipa = prm.pencil
     ipt = Tuple(d for d in 1:3 if d != ipa)
     np = MPI.Comm_size(comm)
-    dims = choose_dims(prm.dims, ng, ipt, np)
+    dims = choose_dims(prm.ranks, ng, ipt, np)
     prod(dims) == np || error("dims = $dims does not match $np MPI tasks")
     pd = ntuple(d -> d == ipa ? 1 : dims[findfirst(==(d), ipt)], 3)
     n = ng .÷ pd
     n .* pd == ng || error("ng = $ng must be divisible by the processor grid $pd")
-    per = ntuple(d -> prm.cbcpre[1, d] == prm.cbcpre[2, d] == 'P', 3)
+    per = ntuple(d -> prm.pbc[1, d] == prm.pbc[2, d] == 'P', 3)
     _, _, _, coords, comm = init_global_grid(n[1] + 2, n[2] + 2, n[3] + 2; dimx = pd[1], dimy = pd[2], dimz = pd[3],
                                              periodx = per[1], periody = per[2], periodz = per[3],
                                              reorder = 0, quiet = true, init_MPI = !MPI.Initialized(), comm = comm)
     lo = Tuple(coords .* n .+ 1); hi = lo .+ n .- 1
-    l = prm.l
+    l = prm.L
     dl = l ./ ng; hl = dl .^ (-1)
-    dzc_glob, dzf_glob, zc_glob, zf_glob = grid_spacing(prm.gtype, ng[3], prm.gr, l[3], per[3], prm.is_gridpoint_natural_channel)
+    dzc_glob, dzf_glob, zc_glob, zf_glob = grid_spacing(prm.stretch, ng[3], prm.stretch_factor, l[3], per[3])
     kk = lo[3]:lo[3]+n[3]+1                                 # local 0:n+1 in the global 0:ng+1 arrays
     dzc, dzf, zc, zf = dzc_glob[kk], dzf_glob[kk], zc_glob[kk], zf_glob[kk]
     hzc = dzc .^ (-1); hzf = dzf .^ (-1)
@@ -179,7 +180,7 @@ function Grid(prm, comm = MPI.COMM_WORLD)
     Grid(ng, n, lo, hi, l, dl, hl, ipa, dims, per, dzc, dzf, zc, zf,
          dzc_glob, dzf_glob, zc_glob, zf_glob, dzc_glob .^ (-1), dzf_glob .^ (-1), xg(1, 0.5), xg(1, 0.0), xg(2, 0.5), xg(2, 0.0),
          dev(hzc), dev(hzf), dev(wzm), dev(wzp), vol_c, vol_f, edge, drc, drf,
-         ntuple(c -> BC(prm.cbcvel[:, :, c], prm.bcvel[:, :, c], c), 3), BC(prm.cbcpre, prm.bcpre), comm, topo)
+         ntuple(c -> BC(prm.ubc[:, :, c], prm.ubc_val[:, :, c], c), 3), BC(prm.pbc, prm.pbc_val), comm, topo)
 end
 
 # ## Grid files

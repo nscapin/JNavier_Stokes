@@ -1,4 +1,4 @@
-# helpers for cases/*/check.jl: read the files of a finished run and compare with references
+# helpers for examples/*/check.jl: read the files of a finished run and compare with references
 module Checks
 
 export Result, compare, regress, geometry, field, zgrid, lastrow, interp

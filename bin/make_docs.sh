@@ -5,5 +5,5 @@ set -e
 cd "$(dirname "$0")/.."
 julia=${JULIA:-$(command -v julia || echo "$HOME/.juliaup/bin/julia")}
 rm -rf docs
-"$julia" bin/show.jl --md docs src cases
+"$julia" bin/show.jl --md docs src examples
 echo "docs/ remade"

@@ -6,8 +6,8 @@
 # so nothing is written to the repository. Equations are typeset by KaTeX, loaded from the web.
 #
 #     julia bin/show.jl src/poisson.jl        # one page
-#     julia bin/show.jl src cases             # an index of all the .jl files in these folders
-#     julia bin/show.jl --md docs src cases   # markdown pages into docs/, for GitHub (see below)
+#     julia bin/show.jl src examples          # an index of all the .jl files in these folders
+#     julia bin/show.jl --md docs src examples # markdown pages into docs/, for GitHub (see below)
 
 using Markdown
 

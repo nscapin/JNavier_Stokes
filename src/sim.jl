@@ -1,6 +1,6 @@
 # # The simulation
 #
-# A `Sim` holds the whole state of a run: input, grid, Poisson and Helmholtz solvers, fields, the
+# A `Sim` holds the whole state of a run: parameters, grid, Poisson and Helmholtz solvers, fields, the
 # list of components and the counters of the time loop. The solver keeps no state in global
 # variables (ImplicitGlobalGrid holds its own grid state, so a process runs one `Sim` at a time).
 # Several runs can follow one another in the same Julia session.
@@ -24,7 +24,7 @@
 # With implicit diffusion the viscous term is split evenly between the old and the new velocity
 # (Crank-Nicolson within each stage): $\mathbf{u}^*$ solves a Helmholtz equation
 # $(1 - \tfrac12 \nu \alpha_k \Delta t \nabla^2)\mathbf{u}^* = \dots$ and the pressure update gains the term
-# $-\tfrac12 \nu \alpha_k \Delta t \nabla^2 \phi$. With `is_impdiff_1d` only the $z$ diffusion is
+# $-\tfrac12 \nu \alpha_k \Delta t \nabla^2 \phi$. With `implicit = :z` only the $z$ diffusion is
 # implicit.
 #
 # `RK3` lists $(\gamma_k, \rho_k)$. `SMALL` is the largest divergence accepted by the periodic check.
@@ -38,7 +38,7 @@ const SMALL = eps()*10.0^7                       # epsilon*10^(precision/2)
 # divergence check.
 
 mutable struct Sim
-    prm::Params; nml::Nml
+    prm::Params
     g::Grid; pw::PencilWork; ps::Solver; sv::Any
     u::Any; p::Any; phi::Any                 # velocity (x, y, z), pressure, pressure correction
     rhs::Any; rhs0::Any; dif::Any            # explicit terms (this and previous stage), implicit diffusion
@@ -60,54 +60,58 @@ say(sim, x...) = ismaster(sim.g.comm) && println(x...)
 
 # ## Setup
 #
-# The constructor reads the namelist, builds the grid and the pencil decomposition, the pressure solver
-# and, with implicit diffusion, one Helmholtz solver per velocity component (each with its own
-# staggering and boundary conditions). The pressure problem is singular, defined up to a constant, when
-# no pressure boundary is Dirichlet. Without implicit diffusion `dif` is the same array as `rhs`. The
-# components (scalars first, then the user ones, then the outputs) are set up after the core, so that
-# they can use the grid. Namelist entries that nobody read are an error at once; the core checks and
-# those of the components are then collected and reported together.
+# The constructor turns the keywords into `Params` (see `setup.jl`), builds the grid and the pencil
+# decomposition, the pressure solver and, with implicit diffusion, one Helmholtz solver per velocity
+# component (each with its own staggering and boundary conditions). The pressure problem is singular,
+# defined up to a constant, when no pressure boundary is Dirichlet. Without implicit diffusion `dif` is
+# the same array as `rhs`. The components (tracers first, then the user ones, then the outputs) are set
+# up after the core, so that they can use the grid. The checks of the core and of the components are
+# collected and reported together.
+#
+# `COMM` is the communicator used when none is given; the C interface sets it before running a
+# setup file.
+
+const COMM = Ref{Any}(nothing)
 
 """
-    Sim(input; components = Component[], output = Output(), datadir = "data", comm = MPI.COMM_WORLD)
+    Sim(; ν, n, L, bc, init, stop, ..., tracers = Tracer[], boussinesq = nothing,
+        components = Component[], output = Output(), datadir = "data", comm = MPI.COMM_WORLD)
 
-Reads the namelist `input` (file name or IO), sets up grid, solvers and fields. Scalars are added
-when `nscal > 0`; `components` are user extensions, `output` the field outputs (`nothing`: none).
+Sets up grid, solvers and fields from the keywords listed in `setup.jl`. `tracers` are transported
+scalars, the first one driving the flow with `boussinesq = β`; `components` are user extensions,
+`output` the field outputs (`nothing`: none).
 """
-function Sim(input; components = Component[], output = Output(), datadir = "data", comm = MPI.COMM_WORLD)
+function Sim(; tracers = Tracer[], boussinesq = nothing, components = Component[], output = Output(),
+             datadir = "data", comm = nothing, kw...)
     MPI.Initialized() || MPI.Init()
+    comm = something(comm, COMM[], MPI.COMM_WORLD)
     wtime0 = MPI.Wtime()
-    nml = Nml(input)
-    prm = Params(nml)
-    prm.is_poisson_dtdma && error("is_poisson_dtdma = T is not available")
+    prm = params(; nscal = length(tracers), kw...)
     g = Grid(prm, comm)
-    prm.is_impdiff && any(g.n[d] == 1 && g.ng[d] > 1 for d in 1:3) &&
+    prm.implicit && any(g.n[d] == 1 && g.ng[d] > 1 for d in 1:3) &&
         error("implicit diffusion needs at least 2 points per task along decomposed directions")
     pw = PencilWork(g.topo, g.ng, g.pencil_dir)
     range_local(pencil((pw.px, pw.py, pw.pz)[g.pencil_dir])) == ntuple(d -> g.lo[d]:g.hi[d], 3) ||
         error("pencil/halo layout mismatch")
-    ps = Solver(pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, prm.cbcpre, prm.bcpre, ('c', 'c', 'c'); singular = all(prm.cbcpre .!= 'D'))
+    ps = Solver(pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, prm.pbc, prm.pbc_val, ('c', 'c', 'c'); singular = all(prm.pbc .!= 'D'))
     cfs = (('f', 'c', 'c'), ('c', 'f', 'c'), ('c', 'c', 'f'))
-    sv = prm.is_impdiff ? ntuple(c -> Solver(pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, prm.cbcvel[:, :, c], prm.bcvel[:, :, c], cfs[c]), 3) :
+    sv = prm.implicit ? ntuple(c -> Solver(pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, prm.ubc[:, :, c], prm.ubc_val[:, :, c], cfs[c]), 3) :
                           nothing
     sz = g.n .+ 2
     z() = @zeros(sz...)
     vec() = (x = z(), y = z(), z = z())
     u, rhs, rhs0 = vec(), vec(), vec()
-    dif = prm.is_impdiff ? vec() : rhs
+    dif = prm.implicit ? vec() : rhs
     comps = Component[]
-    if prm.nscal > 0
-        push!(comps, Scalars())
-    else
-        foreach(k -> push!(nml.used, ("scalar", k)), keys(get(nml.groups, "scalar", Dict())))   # read only if nscal > 0
-    end
+    isempty(tracers) && boussinesq === nothing || push!(comps, Scalars(; tracers = collect(Tracer, tracers), boussinesq))
     append!(comps, components)
     output === nothing || push!(comps, output)
-    sim = Sim(prm, nml, g, pw, ps, sv, u, z(), z(), rhs, rhs0, dif, comps,
-              prm.is_bulk_forcing_wall_shear ? WallStress() : nothing,
-              0, 0.0, 0.0, 0.0, 0.0, min_spacing(g, prm.is_impdiff_1d), 0.0, (0.0, 0.0, 0.0), datadir, 0, wtime0, false, false, 0.0, 0)
+    sim = Sim(prm, g, pw, ps, sv, u, z(), z(), rhs, rhs0, dif, comps,
+              prm.wall_shear ? WallStress() : nothing,
+              0, 0.0, 0.0, 0.0, 0.0, min_spacing(g, prm.implicit_z), 0.0, (0.0, 0.0, 0.0), datadir, 0, wtime0, false, false, 0.0, 0)
+    ismaster(g.comm) && mkpath(datadir)          # the components may open files in setup!
+    MPI.Barrier(g.comm)
     foreach(c -> setup!(c, sim), comps)
-    check_unused(nml)
     err = vcat(check_input(prm, g), (check(c, sim) for c in comps)...)
     isempty(err) || error(join(("ERROR: " * e for e in unique(err)), "\n"))
     sim.alpha_max = maximum((max_diffusivity(c) for c in comps); init = 0.0)
@@ -120,14 +124,14 @@ end
 io_vars(sim) = vcat(["u" => sim.u.x, "v" => sim.u.y, "w" => sim.u.z, "p" => sim.p], (io_fields(c) for c in sim.comps)...)
 
 # Time step: the stability limit `dt_cfl` of `dt_max` (advection, and diffusion unless it is implicit
-# in all directions) times `cfl`, capped at `dtmax`; or the fixed `dt_f` if positive. It is recomputed
-# only at the checks every `icheck` steps.
+# in all directions) times `cfl`, capped at the `dt_max` of the setup; or the fixed `dt` if given. It is
+# recomputed only at the checks every `check_every` steps.
 
 function set_dt!(sim)
     prm = sim.prm
-    sim.dt_cfl = dt_max(sim.g, prm.visc, sim.alpha_max, sim.dxmin, sim.u;
-                       imp3d = prm.is_impdiff && !prm.is_impdiff_1d)
-    sim.dt = prm.dt_f > 0 ? prm.dt_f : min(prm.cfl*sim.dt_cfl, prm.dtmax)
+    sim.dt_cfl = dt_max(sim.g, prm.ν, sim.alpha_max, sim.dxmin, sim.u;
+                       imp3d = prm.implicit && !prm.implicit_z)
+    sim.dt = prm.dt_fixed > 0 ? prm.dt_fixed : min(prm.cfl*sim.dt_cfl, prm.dt_cap)
     sim.dti = 1/sim.dt
     say(sim, " dt_cfl = ", sim.dt_cfl, " dt = ", sim.dt)
 end
@@ -142,7 +146,7 @@ end
 
 function start!(sim)
     prm, g = sim.prm, sim.g
-    if prm.is_debug
+    if prm.verbose
         say(sim, " *** JNavierStokes build information ***")
         say(sim, " Julia version: ", VERSION, ", threads: ", Threads.nthreads())
         say(sim, " MPI version: ", strip(MPI.Get_library_version()))
@@ -164,7 +168,7 @@ function start!(sim)
             sim.time, sim.istep = t, i
         end
         say(sim, " *** Checkpoint loaded at time = ", sim.time, " time step = ", sim.istep, ". ***")
-        if prm.is_overwrite_save && prm.nsaves_max > 0
+        if prm.save_overwrite && prm.save_keep > 0
             c = 0
             if ismaster(g.comm)
                 lnk = joinpath(sim.datadir, "fld_u.bin")
@@ -196,10 +200,10 @@ function step!(sim)
     prm, g = sim.prm, sim.g
     r = interior(g); rall = ntuple(d -> 1:g.n[d]+2, 3)
     m = Metric(g)
-    imp, oned = prm.is_impdiff, prm.is_impdiff_1d
+    imp, oned = prm.implicit, prm.implicit_z
     mode = !imp ? Val(:exp) : oned ? Val(:imp1d) : Val(:imp)
-    forced_rk = prm.is_forced .& !prm.is_bulk_forcing_wall_shear
-    visc, dt, u = prm.visc, sim.dt, sim.u
+    forced_rk = prm.bulk .& !prm.wall_shear
+    visc, dt, u = prm.ν, sim.dt, sim.u
     sim.istep += 1
     sim.time += dt
     gradp = (0.0, 0.0, 0.0)
@@ -212,7 +216,7 @@ function step!(sim)
         foreach(c -> substep!(c, sim, irk), sim.comps)
         if sim.ws !== nothing
             sim.ws.tauo .= sim.ws.tau
-            sim.ws.tau .= wall_stress(u, prm.is_forced, g, prm.cbcpre, visc)
+            sim.ws.tau .= wall_stress(u, prm.bulk, g, prm.pbc, visc)
         end
         momentum_rhs!(sim.rhs, sim.dif, u, m, visc, mode, r)
         buoy = nothing
@@ -220,10 +224,10 @@ function step!(sim)
             b = buoyancy(c, sim)
             b === nothing || (buoy = b)
         end
-        rk_stage!(u, sim.rhs, sim.rhs0, sim.dif, sim.p, f1, f2, f12, prm.bforce, m, buoy, Val(imp), r)
+        rk_stage!(u, sim.rhs, sim.rhs0, sim.dif, sim.p, f1, f2, f12, prm.body_force, m, buoy, Val(imp), r)
         sim.rhs, sim.rhs0 = sim.rhs0, sim.rhs
         imp || (sim.dif = sim.rhs)
-        f = bulk_forcing(u, forced_rk, prm.velf, g)
+        f = bulk_forcing(u, forced_rk, prm.bulk_velocity, g)
         if imp
             helmholtz_rhs!(u, sim.dif, f12, f, r)
             foreach((s, a) -> solve_helmholtz!(s, g, a, alpha, oned), sim.sv, u)
@@ -249,8 +253,8 @@ end
 
 # ## Checkpoints
 #
-# Three naming schemes, from `is_overwrite_save` and `nsaves_max`: a single set `fld_<name>.bin`
-# overwritten at every save (`nsaves_max <= 0`), `nsaves_max` rotating sets `fld_<slot>_<name>.bin`,
+# Three naming schemes, from `overwrite` and `keep` of `checkpoint`: a single set `fld_<name>.bin`
+# overwritten at every save (`keep = 0`), `keep` rotating sets `fld_<slot>_<name>.bin`,
 # or one set per save `fld_<step>_<name>.bin`. In the last two cases `fld_<name>.bin` is a symlink to
 # the latest set, and the rotation is logged in `log_checkpoints.out`.
 #
@@ -259,7 +263,7 @@ end
 
 function save_checkpoint!(sim)
     prm, g, dd = sim.prm, sim.g, sim.datadir
-    ow, nmax = prm.is_overwrite_save, prm.nsaves_max
+    ow, nmax = prm.save_overwrite, prm.save_keep
     filename = if ow && nmax <= 0
         "fld"
     elseif ow
@@ -294,13 +298,13 @@ end
 
 # ## The loop
 #
-# `advance!` runs one step, then tests the stopping criteria (`stop_type`: number of steps, simulated
-# time, wall-clock hours since the start). Every `icheck` steps it recomputes the time step and the
-# divergence, and stops the run (`kill`) if the divergence exceeds `SMALL` or is NaN; a killed run
+# `advance!` runs one step, then tests the stopping criteria (`stop`: number of steps, simulated
+# time, wall-clock hours since the start). Every `check_every` steps it recomputes the time step and
+# the divergence, and stops the run (`kill`) if the divergence exceeds `SMALL` or is NaN; a killed run
 # writes no checkpoint, to keep the last good one. Then the 0D logs (`time.out`, `forcing.out` when a
-# body force or a bulk forcing is active, with the bulk velocities), the outputs of the components,
-# and, if checkpoints are enabled (`isave` or `tsave` positive), a checkpoint when one is due or the run
-# ends.
+# body force or a bulk forcing is active, with the bulk velocities) every `log_every` steps or
+# `log_period` of time, the outputs of the components and the events, and, unless `checkpoint =
+# nothing`, a checkpoint when one is due or the run ends.
 
 """
     advance!(sim)
@@ -315,33 +319,33 @@ function advance!(sim)
     say(sim, " Time step #", sim.istep + 1, " Time = ", sim.time + sim.dt)
     step!(sim)
     istep, time = sim.istep, sim.time
-    prm.stop_type[1] && istep >= prm.nstep && (done = true)
-    prm.stop_type[2] && time >= prm.time_max && (done = true)
-    prm.stop_type[3] && MPI.Allreduce((MPI.Wtime() - sim.wtime0)/3600, max, g.comm) >= prm.tw_max && (done = true)
-    if prm.icheck > 0 && istep % prm.icheck == 0
+    istep >= prm.stop_steps && (done = true)
+    time >= prm.stop_time && (done = true)
+    isfinite(prm.stop_hours) && MPI.Allreduce((MPI.Wtime() - sim.wtime0)/3600, max, g.comm) >= prm.stop_hours && (done = true)
+    if prm.check_every > 0 && istep % prm.check_every == 0
         say(sim, " Checking stability and divergence...")
         set_dt!(sim)
         divtot, divmax = divergence_norms(g, sim.u)
         say(sim, " Velocity divergence norms: Mean = ", divtot, " | Maximum = ", divmax)
-        if (divmax > SMALL && !prm.is_mask_divergence_check) || isnan(divtot)
+        if (divmax > SMALL && prm.check_divergence) || isnan(divtot)
             say(sim, " ERROR: maximum divergence is too large.\n Aborting...")
             done = sim.kill = true
         end
     end
-    if output_due(istep, prm.iout0d, prm.tout0d, t0, time)
+    if output_due(istep, prm.log_every, prm.log_period, t0, time)
         append_row(g.comm, joinpath(dd, "time.out"), (istep, sim.dt, time))
-        if any(abs.(prm.bforce) .> 0) || any(abs.(sim.gradp) .> 0)
-            mvel = ntuple(d -> abs(prm.bforce[d]) > 0 || abs(sim.gradp[d]) > 0 ?
+        if any(abs.(prm.body_force) .> 0) || any(abs.(sim.gradp) .> 0)
+            mvel = ntuple(d -> abs(prm.body_force[d]) > 0 || abs(sim.gradp[d]) > 0 ?
                              bulk_mean(sim.u[d], d == 3 ? g.vol_c : g.vol_f, g) : 0.0, 3)
-            append_row(g.comm, joinpath(dd, "forcing.out"), (time, prm.bforce..., sim.gradp..., mvel...))
+            append_row(g.comm, joinpath(dd, "forcing.out"), (time, prm.body_force..., sim.gradp..., mvel...))
         end
         foreach(c -> log_step!(c, sim), sim.comps)
     end
     foreach(c -> output!(c, sim, t0, time, false), sim.comps)
-    if (prm.isave > 0 || prm.tsave > 0) && !sim.kill && (output_due(istep, prm.isave, prm.tsave, t0, time) || done)
+    if prm.saving && !sim.kill && (output_due(istep, prm.save_every, prm.save_period, t0, time) || done)
         save_checkpoint!(sim)
     end
-    if prm.is_timing
+    if prm.timing
         t12 = MPI.Wtime() - t12
         np = MPI.Comm_size(g.comm)
         say(sim, " Average, minimum & maximum elapsed time: ")
@@ -370,16 +374,17 @@ function run!(sim)
     finish!(sim)
 end
 
-# `run_case` is the entry point for a case directory. It releases the grid at the end (but not MPI,
-# so that several cases can run in one process) and turns an aborted run into an error.
+# `run_case` builds and runs a `Sim` in one call. It releases the grid at the end (but not MPI, so
+# that several runs can follow in one process, e.g. a run and its restart) and turns an aborted run
+# into an error.
 
 """
-    run_case(input = "input.nml"; kw...)
+    run_case(; kw...)
 
-Runs a case: `Sim(input; kw...)`, then `run!`. Returns the `Sim`.
+`Sim(; kw...)`, then `run!`. Returns the `Sim`.
 """
-function run_case(input = "input.nml"; kw...)
-    sim = run!(Sim(input; kw...))
+function run_case(; kw...)
+    sim = run!(Sim(; kw...))
     finalize_global_grid(; finalize_MPI = false)
     sim.kill && error("simulation aborted")
     sim

@@ -21,7 +21,7 @@ static int failed(void)
   return 1;
 }
 
-int jns_init(const char *namelist, int fcomm)
+int jns_init(const char *setup, int fcomm)
 {
   if (!jl_is_initialized())
     jl_init();
@@ -30,7 +30,7 @@ int jns_init(const char *namelist, int fcomm)
     return 1;
   void **p = (void **) jl_array_data(v, void *);
   p_init = p[0]; p_step = p[1]; p_time = p[2]; p_istep = p[3]; p_field = p[4]; p_finalize = p[5];
-  return p_init(namelist, fcomm);
+  return p_init(setup, fcomm);
 }
 
 int jns_step(void) { return p_step(); }
