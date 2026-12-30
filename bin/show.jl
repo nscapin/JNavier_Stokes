@@ -7,7 +7,7 @@
 #
 #     julia bin/show.jl src/poisson.jl        # one page
 #     julia bin/show.jl src cases             # an index of all the .jl files in these folders
-#     julia bin/show.jl --out site src cases  # write the pages into site/, open nothing
+#     julia bin/show.jl --md pages src cases  # markdown pages into pages/, for GitHub (see below)
 
 using Markdown
 
@@ -59,25 +59,41 @@ page(title, body) = """
     $body
     """
 
-# `--out dir` writes the pages into `dir` and opens nothing: this is how the website is built
-# (`.github/workflows/pages.yml`). The index page is the README followed by the list of files.
+# `--md dir` writes the pages as markdown files into `dir`, with the same folder structure and a
+# README.md that lists them, and opens nothing. GitHub displays them, equations included: the
+# workflow `.github/workflows/docs.yml` runs this on every push and puts the result on the branch
+# `docs`, so the sources can be read as pages on github.com while `main` holds only the code.
 args = copy(ARGS)
-i = findfirst(==("--out"), args)
-out = i === nothing ? nothing : (o = args[i+1]; deleteat!(args, i:i+1); o)
+i = findfirst(==("--md"), args)
+md = i === nothing ? nothing : (o = args[i+1]; deleteat!(args, i:i+1); o)
 
 files = String[]
 for a in args
     isdir(a) ? append!(files, sort(filter(endswith(".jl"), [joinpath(r, f) for (r, _, fs) in walkdir(a) for f in fs]))) :
                push!(files, a)
 end
-isempty(files) && (println("usage: julia bin/show.jl [--out dir] file.jl|folder ..."); exit(1))
+isempty(files) && (println("usage: julia bin/show.jl [--md dir] file.jl|folder ..."); exit(1))
 
-dir = out === nothing ? mktempdir(; cleanup = false) : mkpath(out)
+if md !== nothing
+    page_md(f) = replace(f, r"^\./" => "", r"\.jl$" => ".md")
+    for f in files
+        p = joinpath(md, page_md(f))
+        mkpath(dirname(p))
+        repo = get(ENV, "GITHUB_REPOSITORY", "nscapin/JNavier_Stokes")
+        write(p, literate(f), "\n---\nSource: [`$f`](https://github.com/$repo/blob/main/$f)\n")
+    end
+    list = join(("- [`$f`]($(page_md(f)))" for f in files), "\n")
+    write(joinpath(md, "README.md"), "# JNavierStokes: the sources as pages\n\n" *
+          "Generated from the branch `main` on every push; the code is in the `.jl` files there.\n\n$list\n")
+    exit()
+end
+
+dir = mktempdir(; cleanup = false)
 name(f) = replace(f, r"^\./" => "", "/" => "_") * ".html"
 for f in files
     write(joinpath(dir, name(f)), page(f, tohtml(literate(f))))
 end
-first_page = if length(files) == 1 && out === nothing
+first_page = if length(files) == 1
     joinpath(dir, name(files[1]))
 else
     readme = isfile("README.md") ? tohtml(read("README.md", String)) : ""
@@ -86,4 +102,4 @@ else
     joinpath(dir, "index.html")
 end
 println(first_page)
-out === nothing && run(`$(Sys.isapple() ? "open" : "xdg-open") $first_page`; wait = false)
+run(`$(Sys.isapple() ? "open" : "xdg-open") $first_page`; wait = false)

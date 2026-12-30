@@ -1,0 +1,26 @@
+# Writes the literate sources as markdown pages (bin/show.jl --md) to the branch docs, where GitHub
+# displays them; main keeps only the code
+name: docs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - run: julia bin/show.jl --md pages src cases
+      - name: replace the branch docs with the new pages
+        run: |
+          cd pages
+          git init -q -b docs
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+              commit -qm "pages of ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" docs
