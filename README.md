@@ -1,12 +1,14 @@
 # JNavierStokes
 
-Incompressible Navier–Stokes solver in Julia on structured grids: 
-channels, ducts, cavities, boundary layers, and periodic boxes, with optional transported scalars and
-Boussinesq buoyancy. Runs on CPUs with MPI; the GPU path is planned.
+A Julia solver for the incompressible Navier–Stokes equations: second-order finite differences
+on a staggered grid, pressure projection, and a direct FFT-based Poisson solver, the approach of
+the popular solver [CaNS](https://github.com/CaNS-World/CaNS) (P. Costa). The code is organised
+in the spirit of [Basilisk](http://basilisk.fr) (S. Popinet): optional physics as components,
+loops written with iterators, literate sources, and test cases that check themselves.
 
-The numerics are taken from [CaNS](https://github.com/CaNS-World/CaNS) (P. Costa). The structure
-(components, cases with their own checks, bug reports) follows [Basilisk](http://basilisk.fr)
-(S. Popinet). See [LICENSE](LICENSE).
+It handles channels, ducts, cavities, boundary layers and periodic boxes, with optional
+transported scalars and Boussinesq buoyancy, on CPUs with MPI; a GPU backend is planned. See
+[LICENSE](LICENSE).
 
 ## Numerics
 
