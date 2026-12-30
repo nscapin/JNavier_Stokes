@@ -60,9 +60,9 @@ page(title, body) = """
     """
 
 # `--md dir` writes the pages as markdown files into `dir`, with the same folder structure and a
-# README.md that lists them, and opens nothing. GitHub displays them, equations included: the
-# workflow `.github/workflows/docs.yml` runs this on every push and puts the result on the branch
-# `docs`, so the sources can be read as pages on github.com while `main` holds only the code.
+# README.md that lists them, and opens nothing. GitHub displays them, equations included:
+# `bin/publish_docs.sh` runs this and pushes the result to the branch `docs`, so the sources can be
+# read as pages on github.com while `main` holds only the code.
 args = copy(ARGS)
 i = findfirst(==("--md"), args)
 md = i === nothing ? nothing : (o = args[i+1]; deleteat!(args, i:i+1); o)

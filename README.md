@@ -141,8 +141,8 @@ C drivers must be compiled with `-fPIC`, as in `capi/Makefile`.
 Source files and case checks are literate documents, as in Basilisk: the top-level `# ` comments
 are markdown, equations included, and the rest is code. `julia bin/show.jl src/poisson.jl` renders
 a file as a page in the browser (`julia bin/show.jl src cases` for an index of all files). The page
-is made in a temporary folder; nothing is generated in the repository. On every push the same
-pages are written as markdown to the branch
+is made in a temporary folder; nothing is generated in the repository. `bin/publish_docs.sh`
+writes the same pages as markdown to the branch
 [`docs`](https://github.com/nscapin/JNavier_Stokes/tree/docs), where GitHub displays them.
 
 ## Layout
@@ -152,6 +152,7 @@ src/            solver: stencil (iterators, operators), grid, poisson, kernels, 
                 components: scalars, forcing, output; capi (C interface)
 bin/jns.jl      julia --project bin/jns.jl input.nml
 bin/show.jl     julia bin/show.jl src/poisson.jl: a source file as a page
+bin/publish_docs.sh  the pages as markdown on the branch docs
 capi/           libjns.c, jns.h, driver.c, Makefile
 cases/<name>/   input.nml, check.jl (and optionally run.jl, ref.txt)
 test/           runtests.jl (runner), Checks.jl (helpers for check.jl)
