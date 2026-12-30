@@ -7,7 +7,7 @@
 #
 #     julia bin/show.jl src/poisson.jl        # one page
 #     julia bin/show.jl src cases             # an index of all the .jl files in these folders
-#     julia bin/show.jl --md pages src cases  # markdown pages into pages/, for GitHub (see below)
+#     julia bin/show.jl --md docs src cases   # markdown pages into docs/, for GitHub (see below)
 
 using Markdown
 
@@ -61,8 +61,7 @@ page(title, body) = """
 
 # `--md dir` writes the pages as markdown files into `dir`, with the same folder structure and a
 # README.md that lists them, and opens nothing. GitHub displays them, equations included:
-# `bin/publish_docs.sh` runs this and pushes the result to the branch `docs`, so the sources can be
-# read as pages on github.com while `main` holds only the code.
+# `bin/make_docs.sh` writes them into `docs/`, so the sources can be read as pages on github.com.
 args = copy(ARGS)
 i = findfirst(==("--md"), args)
 md = i === nothing ? nothing : (o = args[i+1]; deleteat!(args, i:i+1); o)
@@ -79,12 +78,11 @@ if md !== nothing
     for f in files
         p = joinpath(md, page_md(f))
         mkpath(dirname(p))
-        repo = get(ENV, "GITHUB_REPOSITORY", "nscapin/JNavier_Stokes")
-        write(p, literate(f), "\n---\nSource: [`$f`](https://github.com/$repo/blob/main/$f)\n")
+        write(p, literate(f), "\n---\nSource: [`$f`]($(relpath(abspath(f), abspath(dirname(p)))))\n")
     end
     list = join(("- [`$f`]($(page_md(f)))" for f in files), "\n")
     write(joinpath(md, "README.md"), "# JNavierStokes: the sources as pages\n\n" *
-          "Generated from the branch `main` on every push; the code is in the `.jl` files there.\n\n$list\n")
+          "Made by `bin/make_docs.sh` from the `.jl` files, which hold the text: edit those, not these pages.\n\n$list\n")
     exit()
 end
 
