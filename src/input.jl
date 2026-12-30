@@ -1,6 +1,17 @@
-# namelist input: every parameter has a default, each component reads its own keys,
-# keys nobody reads are an error (typos do not pass silently)
+# # Input
+#
+# The parameters are read from a namelist file: groups `&name ... /` of assignments
+# `key = values`, with `!` comments, logicals `T`/`F` (or `.true.`, ...), repeat counts `3*0.0`
+# and array sections such as `cbcvel(0:1,1:3,2) = ...`. Group and key names are case
+# insensitive. Every parameter has a default, so a key may be omitted. The core reads its own
+# keys into `Params`, and each component reads its keys from the same `Nml` object in its
+# `setup!`. Every read is recorded; a key nobody read is an error at the end of the setup, so a
+# misspelt parameter does not pass silently.
 
+# ## Parsing
+#
+# The body of an assignment is split into tokens at commas and blanks; a quoted string is one
+# token, without the quotes.
 function nml_tokens(s)
     toks = String[]
     i, n = 1, lastindex(s)
@@ -24,6 +35,7 @@ function nml_tokens(s)
     toks
 end
 
+# A token is a logical, an integer, a real (a `d` exponent is read as `e`) or else a string.
 function nml_value(t)
     tl = lowercase(t)
     tl in ("t", ".t.", ".true.", "true") && return true
@@ -44,6 +56,10 @@ function nml_values(body)
     vals
 end
 
+# `Nml` stores, for every group and key, the list of assignments in input order, each with its
+# index section (empty for the whole array) and its values. Conversion to the expected type is
+# left to `param`, which knows the default and hence the type. A group ends at a `/` that starts
+# a line; the values of a key run up to the next `key =` or `key(section) =`.
 const Assign = Vector{Tuple{String,Vector{Any}}}            # (index section, values), in input order
 
 struct Nml
@@ -69,9 +85,12 @@ function Nml(src)   # file name or IO
     Nml(groups, Set{Tuple{String,String}}(), name)
 end
 
+## `assignments` marks the key as used, also when it is absent
 hasgroup(nml, grp) = haskey(nml.groups, grp)
 assignments(nml, grp, key) = (push!(nml.used, (grp, key)); get(get(nml.groups, grp, Dict{String,Assign}()), key, Assign()))
 
+# Conversion of a parsed value to the type of the default; integers are accepted for reals and
+# any value for strings, everything else is an error naming the key.
 conv(::Type{Bool}, x::Bool, key) = x
 conv(::Type{Int}, x::Integer, key) = Int(x)
 conv(::Type{Float64}, x::Real, key) = Float64(x)
@@ -79,7 +98,10 @@ conv(::Type{String}, x, key) = string(x)
 conv(::Type{Char}, x, key) = (s = string(x); length(s) == 1 ? s[1] : error("`$key`: expected one character, got '$s'"))
 conv(T, x, key) = error("`$key`: cannot read '$x' as $T")
 
-# scalar parameter
+# ## Reading parameters
+#
+# `param(nml, group, key, default)` returns the value of `key`, with the type of `default`. For a
+# scalar the last assignment wins and must hold a single value.
 function param(nml, grp, key, default::T) where T
     a = assignments(nml, grp, key)
     isempty(a) && return default
@@ -88,8 +110,11 @@ function param(nml, grp, key, default::T) where T
     conv(T, vals[1], key)
 end
 
-# array parameter with lower bounds lb, e.g. cbcvel(0:1,1:3,1:3) -> lb = (0, 1, 1);
-# whole-array and sectioned assignments (cbcvel(0:1,1:3,2) = ..., bcvel(1,3,1) = ...)
+# For an array the assignments are applied in order on top of the default. `lb` gives the lower
+# bounds of the indices as written in the input, e.g. `cbcvel(0:1,1:3,1:3)` has
+# `lb = (0, 1, 1)`. A section index may be a single value, `a:b`, `a:`, `:b` or `:`; the values
+# fill the selected elements in column-major order, and fewer values than elements leave the rest
+# unchanged. Tuples are read as vectors.
 function param(nml, grp, key, default::AbstractArray{T}, lb = ntuple(_ -> 1, ndims(default))) where T
     A = copy(default)
     for (sec, vals) in assignments(nml, grp, key)
@@ -116,7 +141,10 @@ end
 
 param(nml, grp, key, default::NTuple{N,T}) where {N,T} = Tuple(param(nml, grp, key, collect(default)))
 
-# groups accepted in input files but not used here
+# ## Unused keys
+#
+# Called once all the components have read their input. Groups listed in `IGNORED_GROUPS` may
+# appear in an input file but are not read.
 const IGNORED_GROUPS = ("cudecomp",)
 
 function check_unused(nml)
@@ -128,7 +156,14 @@ function check_unused(nml)
     nothing
 end
 
-# core parameters: &dns, &numerics, &other_options, &io; defaults below
+# ## Core parameters
+#
+# The parameters of the flow solver, from the groups `&dns`, `&numerics`, `&other_options` and
+# `&io`; the defaults are in the constructor below. Boundary conditions are stored with the side
+# index $0:1$ shifted to $1:2$: `cbcvel[side, direction, component]` is the type (`P`, `D`, `N`)
+# and `bcvel` the value. The input gives the inverse viscosity `visci`. `is_impdiff_1d` implies
+# `is_impdiff`. The I/O options other than the MPI-IO backend are accepted with a warning and
+# ignored.
 Base.@kwdef struct Params
     ng::NTuple{3,Int}; l::NTuple{3,Float64}
     gtype::Int; gr::Float64

@@ -1,19 +1,35 @@
-# initial conditions: init_velocity!, init_scalar!, add_noise!; glibc math and single-precision constants
-# kept on purpose (reproducible fields)
+# # Initial conditions
+#
+# `init_velocity!` and `init_scalar!` fill the velocity, pressure and scalar fields of a new run
+# from the names `inivel` and `iniscal` of the input; `add_noise!` adds a random perturbation.
+# Most velocity fields are a one-dimensional profile $u_s(x_n)$ of the streamwise component
+# along the wall-normal direction, optionally multiplied by a profile along the transverse
+# direction (ducts), rescaled to a prescribed bulk velocity and perturbed. The others are
+# analytic periodic solutions (Taylor-Green, Antuono).
+#
+# Two choices are made for reproducibility, so that the same input always gives the same
+# field to the last bit: the transcendental functions are the ones of glibc's libm (called
+# through `ccall`, since Julia's own versions can differ by an ulp), and some constants are
+# written in single precision and widened to `Float64`. Likewise, the random numbers come from
+# a generator defined here, and do not depend on the domain decomposition.
 
 for f in (:sin, :cos, :log, :exp)
     @eval $(Symbol(:c, f))(x::Float64) = ccall(($(QuoteNode(f)), "libm.so.6"), Float64, (Float64,), x)
 end
 cpow(x::Float64, y::Real) = ccall((:pow, "libm.so.6"), Float64, (Float64, Float64), x, Float64(y))
 
-# xoshiro256** generator, seed scrambled with xor keys; doubles from the top 53 bits
+# ## Random perturbations
+#
+# A xoshiro256** generator. The 32-bit seed is copied into both halves of a 64-bit word, and
+# the four state words are this word xor-ed with four fixed keys. A double in $[0, 1)$ is made
+# of the top 53 bits of the output.
 const GF_XOR = (0xbd0c5b6e50c2df49, 0xd46061cd46e1df38, 0xbb4f4d4ed6103544, 0x114a583d0756ad39)
 
 mutable struct NoiseRng
     s::NTuple{4,UInt64}
 end
 
-function NoiseRng(iseed::Integer)                   # random_seed(put = [iseed, iseed, ...])
+function NoiseRng(iseed::Integer)                   # the same seed in every state word
     u = UInt64(reinterpret(UInt32, Int32(iseed)))
     w = u | (u << 32)
     NoiseRng(ntuple(i -> w ⊻ GF_XOR[i], 4))
@@ -30,7 +46,9 @@ function Base.rand(r::NoiseRng)
     Float64(res & (typemax(UInt64) << 11))*0x1p-64
 end
 
-# P: interior view (1:n) of the field; random numbers drawn over the whole global grid
+# Uniform noise in $[-\text{norm}, \text{norm}]$ added to `P`, the interior view ($1:n$) of a local
+# field. Every task draws the numbers of the whole global grid in the same order ($i$ fastest) and
+# keeps the ones of its own cells, so the field does not depend on the number of tasks.
 function add_noise!(P, ng, lo, iseed, norm)
     r = NoiseRng(iseed)
     n = size(P)
@@ -43,16 +61,28 @@ function add_noise!(P, ng, lo, iseed, norm)
     end
 end
 
+# Rescales `P` (interior view) so that its volume average is `mean`. `ratio[k+1]` is the cell
+# volume over the domain volume at the local grid index $k$. A field of zero mean is left alone.
 function set_mean!(P, ratio, mean, comm)     # ratio: grid volume ratio, local 0:n+1
     m = 0.0
-    for k in axes(P, 3), j in axes(P, 2), i in axes(P, 1)
-        m += P[i, j, k]*ratio[k+1]
-    end
+    @foreach reduction(+:m) axes(P) m += P[I]*ratio[k+1]
     m = MPI.Allreduce(m, +, comm)
     abs(m) > eps() && (P .= P ./ m .* mean)
 end
 
-# 1D profiles over z = zc(1:n) (zc given 0:n+1)
+# ## One-dimensional profiles
+#
+# Functions of the wall-normal coordinate normalised by the profile length, $z \in [0, 1]$,
+# sampled at the centres `zc[k+1]`, $k = 1, \dots, n$:
+#
+# - Couette, $\tfrac12(1 - 2z)$ times `norm` (from $+\tfrac12$ to $-\tfrac12$);
+# - Poiseuille, $6z(1 - z)$ times `norm`, whose mean over $[0, 1]$ is `norm`;
+# - a tanh boundary layer, equal to `norm` at the wall and decaying to zero around $z = d$, with
+#   $\theta = 54\nu/U$ setting the width of the transition;
+# - a turbulent mean profile for bulk Reynolds number $Re_b$: with the friction Reynolds number
+#   estimated as $Re_\tau = 0.09\,Re_b^{0.88}$ and $z^+ = 2 Re_\tau z$ measured from the nearest
+#   wall, $u^+ = z^+$ for $z^+ \le 11.6$ and $u^+ = 2.5 \ln z^+ + 5.5$ above. It is rescaled to the
+#   bulk velocity afterwards.
 couette(zc, n, norm) = [0.5*(1 - 2*zc[k+1])*norm for k in 1:n]
 poiseuille(zc, n, norm) = [6*zc[k+1]*(1 - zc[k+1])*norm for k in 1:n]
 
@@ -70,8 +100,44 @@ function log_profile(zc, n, reb)
     end
 end
 
+# ## Velocity
+#
+# The streamwise direction `ids` is $x$ unless the name ends in `-x`, `-y` or `-z` (e.g.
+# `poi-z`). The wall-normal direction `idn` and the transverse direction `idt` follow from it,
+# and `us`, `ut`, `un` are the arrays of the streamwise, transverse and normal components. The
+# profiles are evaluated at the cell centres along `idn` (`rn`) and `idt` (`rt`), on the
+# indices $0:n+1$.
+#
+# The names `hcp`, `hcl` and `hdc` are half channels: the profile length is twice the domain
+# height, so the domain holds the lower half of the channel profile. With `poi` and `log` and
+# walls also along the transverse direction (duct), the profile is the product of the two 1D
+# profiles. The cases:
+#
+# - `cou`: linear profile between the wall velocities `bcvel` (plane Couette);
+# - `poi`, `hcp`: Poiseuille with bulk velocity `velf` (if forced) or 1;
+# - `tbl`: tanh boundary layer of unit thickness, with noise;
+# - `iop`: Poiseuille of bulk velocity $\tfrac12|U_1 + U_2|$ (the wall velocities), shifted to zero
+#   mean;
+# - `zer`, `uni`: zero, uniform;
+# - `log`, `hcl`: turbulent mean profile with noise;
+# - `tgv`: 3D Taylor-Green vortex, $u = \sin x \cos y \cos z$, $v = -\cos x \sin y \cos z$, with
+#   coordinates scaled by $2\pi/l$;
+# - `tgv-2d-x|y|z`: 2D Taylor-Green vortex in the plane normal to the given direction, with its
+#   pressure $p = -\tfrac14(\cos 2x_a + \cos 2x_b)$; here the coordinates are not rescaled, so the
+#   period is $2\pi$;
+# - `ant`: the triperiodic flow of Antuono (2020), with $p = -\tfrac12|\mathbf u|^2$;
+# - `pdc`, `hdc`: Poiseuille driven by the pressure gradient `bforce`. In the laminar case the bulk
+#   velocity is $U_b = b\,h^2/(3\nu)$, $h$ the half height; with `is_wallturb`,
+#   $u_\tau = \sqrt{b h}$, $Re_\tau = u_\tau h/\nu$ and $U_b$ from the inverse of the
+#   $Re_\tau(Re_b)$ estimate above.
+#
+# Each component is evaluated at its own face: $x$ at the faces for $u$ and at the centres for
+# $v$ and $w$, and so on. With `is_wallturb` the two cross-stream components are replaced by a
+# Taylor-Green pair of amplitude $U_b$ and the pressure is set to zero. Noise has amplitude 0.05, with a fixed seed per component; `is_mean`
+# rescales the streamwise component to the bulk velocity, with the volumes of its own faces.
 function init_velocity!(u, v, w, p, prm, g)
     n, lo, dl, l, visc = g.n, g.lo, g.dl, prm.l, prm.visc
+    rg = ntuple(d -> 1:n[d], 3)
     cbcvel, bcvel = prm.cbcvel, prm.bcvel
     U, V, W, P = (zeros(n .+ 2) for _ in 1:4)
     ini = prm.inivel
@@ -116,7 +182,7 @@ function init_velocity!(u, v, w, p, prm, g)
         is_duct && (u1d_t = log_profile(rt ./ l[idt], n[idt], ubulk*l[idt]/visc))
         is_noise = is_mean = true
     elseif ini == "tgv"
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             z = g.zc[k+1]/l[3]*2*pi
             yc = xc(2, j)/l[2]*2*pi; yf = xf(2, j)/l[2]*2*pi
             x_c = xc(1, i)/l[1]*2*pi; x_f = xf(1, i)/l[1]*2*pi
@@ -125,7 +191,7 @@ function init_velocity!(u, v, w, p, prm, g)
         end
     elseif ini in ("tgv-2d-x", "tgv-2d-y", "tgv-2d-z")
         ih = findfirst(ini[end], "xyz"); ia = mod(ih, 3) + 1; ib = mod(ih + 1, 3) + 1
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             c = (xc(1, i), xc(2, j), g.zc[k+1]); f = (xf(1, i), xf(2, j), g.zf[k+1])
             vel = zeros(3)
             vel[ia] =  ccos(f[ia])*csin(c[ib])*uref
@@ -136,7 +202,7 @@ function init_velocity!(u, v, w, p, prm, g)
     elseif ini == "ant"                       # Antuono, JFM 890, A23 (2020)
         a = Float64(4f0*sqrt(2f0)/3f0/sqrt(3f0))
         sh = 0.5*pi
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             zc_ = g.zc[k+1]/l[3]*2*pi + sh; zf_ = g.zf[k+1]/l[3]*2*pi + sh
             yc = xc(2, j)/l[2]*2*pi + sh; yf = xf(2, j)/l[2]*2*pi + sh
             x_c = xc(1, i)/l[1]*2*pi + sh; x_f = xf(1, i)/l[1]*2*pi + sh
@@ -162,7 +228,7 @@ function init_velocity!(u, v, w, p, prm, g)
         error("invalid name for the initial velocity field: '$(prm.inivel)'")
     end
     if !(ini[1:3] in ("tgv", "ant"))
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             ii = (i, j, k)
             us[i+1, j+1, k+1] = u1d_t[ii[idt]]*u1d_n[ii[idn]]
         end
@@ -187,7 +253,7 @@ function init_velocity!(u, v, w, p, prm, g)
         rs = @. rs/l[ids]*2*pi
         rtt = @. rt/l[idt]*2*pi
         rft = [xf(idt, j) for j in 0:n[idt]+1] ./ l[idt] .* 2 .* pi
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             ii = (i, j, k) .+ 1
             x = rs[ii[ids]]; yc = rtt[ii[idt]]; yf = rft[ii[idt]]; zc = rnn[ii[idn]]; zf = rfn[ii[idn]]
             ut[ii...] =  csin(x)*ccos(yf)*ccos(zc)*ubulk
@@ -198,8 +264,15 @@ function init_velocity!(u, v, w, p, prm, g)
     copyto!(u, U); copyto!(v, V); copyto!(w, W); copyto!(p, P)
 end
 
+# ## Scalars
+#
+# One-dimensional profiles along $z$. The reference value is the mean of the two $z$ boundary
+# values, or the target `scalf` of a forced scalar. `cou` is linear between the lower and upper
+# boundary values, `tbl` the tanh boundary layer with the diffusivity in place of $\nu$ (with
+# noise), `dhc` (differentially heated cavity) linear in $x$ between the two $x$ boundary values.
 function init_scalar!(s, ini, bc, alpha, is_forced, scalf, g)
     n, lo, dl, l = g.n, g.lo, g.dl, g.l
+    rg = ntuple(d -> 1:n[d], 3)
     S = zeros(n .+ 2)
     sref = 0.5*(bc[1, 3] + bc[2, 3])
     is_forced && (sref = scalf)
@@ -218,11 +291,11 @@ function init_scalar!(s, ini, bc, alpha, is_forced, scalf, g)
     else
         error("invalid name for the initial scalar field: '$ini'")
     end
-    for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+    @foreach rg begin
         S[i+1, j+1, k+1] = s1d[k]
     end
     if ini == "dhc"
-        for k in 1:n[3], j in 1:n[2], i in 1:n[1]
+        @foreach rg begin
             xx = (i + lo[1] - 1 - 0.5)*dl[1]/l[1]
             S[i+1, j+1, k+1] = (1 - xx)*bc[1, 1] + xx*bc[2, 1]
         end

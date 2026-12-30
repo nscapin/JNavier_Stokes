@@ -1,48 +1,86 @@
-# bulk velocity forcing: by the bulk mean, or by the wall shear stress
+# # Bulk velocity forcing
+#
+# A flow driven at constant flow rate needs a uniform body force $f_c$ in each forced direction
+# $c$. Two ways of computing it are available.
+#
+# - Bulk-mean correction (default): in each Runge-Kutta substage the velocity is shifted by
+#   $f_c = U_c^\text{target} - \langle u_c \rangle$, the difference between the prescribed bulk
+#   velocity `velf` and the current volume average (with implicit diffusion the shift goes into
+#   the right-hand side of the Helmholtz solve).
+# - Wall-shear-stress forcing (`is_bulk_forcing_wall_shear`): $f_c$ is computed from the wall
+#   shear stresses so that it cancels the momentum the walls (and `bforce`) add or remove over the
+#   substage, with the same Runge-Kutta weights used for the momentum equation.
+#
+# In both cases the increments are accumulated over the time step and give the mean pressure
+# gradient needed to keep the flow rate fixed.
 
-function bulk_forcing(u, v, w, forced, velf, g)
-    ntuple(d -> forced[d] ? velf[d] - bulk_mean((u, v, w)[d], d == 3 ? g.vol_c : g.vol_f, g) : 0.0, 3)
-end
+# ## Bulk-mean correction
+#
+# $w$ lives on the $z$ faces, so its control volumes have height $\Delta z^c$ (`vol_c`); the other
+# components use the cell heights (`vol_f`). `add_forcing!` adds the constant `f` to the interior of
+# every forced component.
+bulk_forcing(u, forced, velf, g) =
+    ntuple(d -> forced[d] ? velf[d] - bulk_mean(u[d], d == 3 ? g.vol_c : g.vol_f, g) : 0.0, 3)
 
-function add_forcing!(u, v, w, forced, f, g)
-    ri = ntuple(d -> 2:g.n[d]+1, 3)
-    for (d, a) in enumerate((u, v, w))
-        forced[d] && launch!(add_const!, ri, a, f[d])
-    end
-end
+add_forcing!(u, forced, f, g) = @foreach_dimension forced[dim_x] && add_const!(u.x, f[dim_x], interior(g))
 
-# wall shear stresses averaged over each wall, tau[ib, idir, comp] (zero along periodic directions);
-# tau[1, ...] holds the upper wall and tau[2, ...] the lower one
-function wall_stress(u, v, w, cmpt, g, cbcpre, visc)
-    n, dxi, dyi, (lx, ly, lz) = g.n, g.dli[1], g.dli[2], g.l
-    nx, ny, nz = n
-    dzci, dzfi = Array(g.dzci), Array(g.dzfi)
-    wall(d, ib) = g.is_bound[ib, d] && cbcpre[1, d]*cbcpre[2, d] != "PP"
-    t = zeros(2, 3, 3)                                   # (m, p) -> (1, 2)
-    # u: walls normal to y and z
-    if cmpt[1]
-        wall(2, 1) && (t[2, 2, 1] = sum(((u[i+1, 2, k+1] - u[i+1, 1, k+1])*dyi*visc)/(dxi*dzfi[k+1]*lx*lz) for k in 1:nz for i in 1:nx; init = 0.0))
-        wall(2, 2) && (t[1, 2, 1] = sum(((u[i+1, ny+1, k+1] - u[i+1, ny+2, k+1])*dyi*visc)/(dxi*dzfi[k+1]*lx*lz) for k in 1:nz for i in 1:nx; init = 0.0))
-        wall(3, 1) && (t[2, 3, 1] = sum(((u[i+1, j+1, 2] - u[i+1, j+1, 1])*dzci[1]*visc)/(dxi*dyi*lx*ly) for j in 1:ny for i in 1:nx; init = 0.0))
-        wall(3, 2) && (t[1, 3, 1] = sum(((u[i+1, j+1, nz+1] - u[i+1, j+1, nz+2])*dzci[nz+1]*visc)/(dxi*dyi*lx*ly) for j in 1:ny for i in 1:nx; init = 0.0))
-    end
-    if cmpt[2]
-        wall(1, 1) && (t[2, 1, 2] = sum(((v[2, j+1, k+1] - v[1, j+1, k+1])*dxi*visc)/(dyi*dzfi[k+1]*ly*lz) for k in 1:nz for j in 1:ny; init = 0.0))
-        wall(1, 2) && (t[1, 1, 2] = sum(((v[nx+1, j+1, k+1] - v[nx+2, j+1, k+1])*dxi*visc)/(dyi*dzfi[k+1]*ly*lz) for k in 1:nz for j in 1:ny; init = 0.0))
-        wall(3, 1) && (t[2, 3, 2] = sum(((v[i+1, j+1, 2] - v[i+1, j+1, 1])*dzci[1]*visc)/(dxi*dyi*lx*ly) for j in 1:ny for i in 1:nx; init = 0.0))
-        wall(3, 2) && (t[1, 3, 2] = sum(((v[i+1, j+1, nz+1] - v[i+1, j+1, nz+2])*dzci[nz+1]*visc)/(dxi*dyi*lx*ly) for j in 1:ny for i in 1:nx; init = 0.0))
-    end
-    if cmpt[3]
-        wall(1, 1) && (t[2, 1, 3] = sum(((w[2, j+1, k+1] - w[1, j+1, k+1])*dxi*visc)/(dyi*dzci[k+1]*ly*lz) for k in 1:nz for j in 1:ny; init = 0.0))
-        wall(1, 2) && (t[1, 1, 3] = sum(((w[nx+1, j+1, k+1] - w[nx+2, j+1, k+1])*dxi*visc)/(dyi*dzci[k+1]*ly*lz) for k in 1:nz for j in 1:ny; init = 0.0))
-        wall(2, 1) && (t[2, 2, 3] = sum(((w[i+1, 2, k+1] - w[i+1, 1, k+1])*dyi*visc)/(dxi*dzci[k+1]*lx*lz) for k in 1:nz for i in 1:nx; init = 0.0))
-        wall(2, 2) && (t[1, 2, 3] = sum(((w[i+1, ny+1, k+1] - w[i+1, ny+2, k+1])*dyi*visc)/(dxi*dzci[k+1]*lx*lz) for k in 1:nz for i in 1:nx; init = 0.0))
+# ## Wall shear stress
+#
+# `wall_stress` returns `tau[ib, d, c]`, the viscous stress $\nu\,\partial u_c/\partial x_d$ of each
+# tangential component $c \ne d$ averaged over the wall normal to $d$; `ib = 1` is the upper wall
+# and `ib = 2` the lower one. Directions periodic for the pressure have no walls and stay zero.
+# Each task adds the part of the wall it owns, then the sum over the tasks gives the average.
+function wall_stress(u, cmpt, g, cbcpre, visc)
+    m, t = Metric(g), zeros(2, 3, 3)
+    foreach_boundary(g) do d, side
+        cbcpre[1, d]*cbcpre[2, d] == "PP" && return
+        for c in 1:3
+            c != d && cmpt[c] && (t[3 - side, d, c] = wall_mean(u[c], m, g, c, d, side, visc))
+        end
     end
     MPI.Allreduce!(t, +, g.comm)
     t
 end
 
-# forcing balancing exactly the wall shear over a Runge-Kutta substage (bulk_forcing_wall_shear, relax_time = 0)
+# The wall gradient is the one-sided difference between the first interior value and the ghost
+# value, divided by the distance between the two centres across the wall face (`hc` at the face).
+# The sign is $a_\text{interior} - a_\text{ghost}$ on both walls, so a flow moving in the positive
+# direction gives a positive stress on both. Each term is weighted by its face area
+# $1/(h_{t_1} h_{t_2})$ over the wall area $l_{t_1} l_{t_2}$, $t_1, t_2$ the tangential
+# directions; along $z$ the width of a $w$ face is $\Delta z^c$, hence `hc` for $c = 3$.
+function wall_mean(a, m, g, c, d, side, visc)
+    n, l, ed = g.n, g.l, unit[d]
+    t1, t2 = d == 1 ? (2, 3) : d == 2 ? (1, 3) : (1, 2)
+    r = ntuple(q -> q != d ? (2:n[q]+1) : side == 1 ? (2:2) : (n[q]+1:n[q]+1), 3)
+    h(q, I) = q == 3 && c == 3 ? hc(m, 3, I) : hf(m, q, I)
+    s = 0.0
+    @foreach reduction(+:s) r begin
+        J = side == 1 ? I - ed : I + ed
+        s += ((a[I] - a[J])*hc(m, d, side == 1 ? J : I)*visc)/(h(t1, I)*h(t2, I)*l[t1]*l[t2])
+    end
+    s
+end
+
+# ## Forcing from the wall shear stress
+#
+# Over a substage with weights $\gamma\,\Delta t$ (`f1`) and $\rho\,\Delta t$ (`f2`), the walls
+# change the bulk momentum in direction $c$ by
+# $-\sum_d (\gamma\,\Delta t\,\tau_{dc} + \rho\,\Delta t\,\tau^o_{dc})$, with $\tau_{dc}$ the stress
+# summed over the two walls normal to $d$ and divided by $l_d$ (`tw`, the current substage, and
+# `two`, the previous one), and `bforce` adds $(\gamma + \rho)\Delta t\,b_c$. The explicit forcing
+# removes both:
+# $$ f_c = -(\gamma + \rho)\Delta t\, b_c + \sum_d \left(\gamma\,\Delta t\,\tau_{dc} + \rho\,\Delta t\,\tau^o_{dc}\right). $$
+#
+# With implicit diffusion and walls along $z$ the forcing is applied after the Helmholtz solve
+# $(1 + \alpha L_z)\,u^\text{new} = \text{rhs}$, $\alpha = -\tfrac12 \nu (\gamma + \rho)\Delta t$.
+# Adding a constant $f$ to the right-hand side is the same as adding $f\,g(z)$ to the solution,
+# with $(1 + \alpha L_z) g = 1$ and $g = 0$ at the walls. $g$ depends only on the stage, so it is
+# computed once per stage (on the global $z$ grid, Thomas algorithm) and cached with its mean
+# $\bar g$; it is recomputed when $\Delta t$ changes. The $x$, $y$ walls stay explicit as above;
+# the $z$ walls are treated like the implicit diffusion, i.e. Crank-Nicolson, with the average of
+# the stress at the start of the substage and the stress of the solved field `tau_i`. The constant
+# is divided by $\bar g$ so that the bulk increment is the required one. Only $u$ and $v$ receive
+# this forcing.
 mutable struct WallStress
     tau::Array{Float64,3}; tauo::Array{Float64,3}
     alpha_s::Vector{Float64}; gmean_s::Vector{Float64}; gg::Vector{Vector{Float64}}
@@ -50,7 +88,7 @@ end
 
 WallStress() = WallStress(zeros(2, 3, 3), zeros(2, 3, 3), fill(floatmax(), 3), zeros(3), [Float64[] for _ in 1:3])
 
-function wall_stress_forcing!(ws, irk, rkc, dt, u, v, w, prm, g)
+function wall_stress_forcing!(ws, irk, rkc, dt, u, prm, g)
     f1, f2 = rkc[1]*dt, rkc[2]*dt
     f12 = f1 + f2
     l = g.l
@@ -64,16 +102,16 @@ function wall_stress_forcing!(ws, irk, rkc, dt, u, v, w, prm, g)
             forced[d] || continue
             f[d] = 0.0 - f12*prm.bforce[d] + (f1*(tw[1, d] + tw[2, d] + tw[3, d]) + f2*(two[1, d] + two[2, d] + two[3, d]))
         end
-        add_forcing!(u, v, w, forced, f, g)
+        add_forcing!(u, forced, f, g)
         return Tuple(f)
     end
     # walls along z with implicit diffusion: forcing as f*g(z), (1 + alpha*lap_z) g = 1
     alpha = -0.5*prm.visc*((rkc[1] + rkc[2])*dt)
     if abs(alpha - ws.alpha_s[irk]) > 0
         ws.alpha_s[irk] = alpha
-        ng3 = g.ng[3]; dzci, dzfi = g.dzci_g, g.dzfi_g    # global, 0:ng+1 -> 1:ng+2
-        aa = [alpha*dzfi[k+1]*dzci[k] for k in 1:ng3]
-        cc = [alpha*dzfi[k+1]*dzci[k+1] for k in 1:ng3]
+        ng3 = g.ng[3]; hzc, hzf = g.hzc_glob, g.hzf_glob    # global, 0:ng+1 -> 1:ng+2
+        aa = [alpha*hzf[k+1]*hzc[k] for k in 1:ng3]
+        cc = [alpha*hzf[k+1]*hzc[k+1] for k in 1:ng3]
         bb = @. 1 - aa - cc
         bb[1] = bb[1] - aa[1]; bb[ng3] = bb[ng3] - cc[ng3]
         gz = ones(ng3)
@@ -88,22 +126,19 @@ function wall_stress_forcing!(ws, irk, rkc, dt, u, v, w, prm, g)
         end
         s = 0.0
         for k in 1:ng3
-            s += gz[k]/dzfi[k+1]
+            s += gz[k]/hzf[k+1]
         end
         ws.gmean_s[irk] = s/l[3]
         ws.gg[irk] = [0.0; gz[g.lo[3]:g.lo[3]+g.n[3]-1]; 0.0]
     end
-    for (c, a) in ((1, u), (2, v))
-        forced[c] && boundary!(g, a => g.bc_vel[c]; dirs = 3:3, halo = false)
-    end
-    tau_i = wall_stress(u, v, w, forced, g, prm.cbcpre, prm.visc)
+    # z ghosts of the solved u, v for the wall stress tau_i
+    @foreach_dimension x|y forced[dim_x] && boundary!(g, u.x => g.bc_vel[dim_x]; dirs = 3:3, halo = false)
+    tau_i = wall_stress(u, forced, g, prm.cbcpre, prm.visc)
     for d in 1:3
         forced[d] || continue
         f[d] = (0.0 - f12*prm.bforce[d] + (f1*(tw[1, d] + tw[2, d]) + f2*(two[1, d] + two[2, d])) +
                 0.5*f12*(tw[3, d] + (tau_i[1, 3, d] + tau_i[2, 3, d])/l[3]))/ws.gmean_s[irk]
     end
-    ri = ntuple(d -> 2:g.n[d]+1, 3)
-    forced[1] && launch!(add_profile_z!, ri, u, f[1], ws.gg[irk])
-    forced[2] && launch!(add_profile_z!, ri, v, f[2], ws.gg[irk])
+    @foreach_dimension x|y forced[dim_x] && add_profile_z!(u.x, f[dim_x], ws.gg[irk], interior(g))
     Tuple(f)
 end

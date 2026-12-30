@@ -1,0 +1,30 @@
+&dns
+ng(1:3) = 8, 8, 32
+l(1:3) = 1., 1., 1.
+gtype = 1, gr = 0.
+cfl = 0.95, dtmax = 1.e5, dt_f = -1.
+visci = 1.
+inivel = 'zer'
+is_wallturb = F
+nstep = 1000000, time_max = 2., tw_max = 1.
+stop_type(1:3) = F, T, F
+restart = F, is_overwrite_save = T, nsaves_max = 0
+icheck = 10, iout0d = 10, iout1d = 1000000, iout2d = 1000000, iout3d = 1000000, isave = 1000000
+cbcvel(0:1,1:3,1) = 'P','P', 'P','P', 'D','D'
+cbcvel(0:1,1:3,2) = 'P','P', 'P','P', 'D','D'
+cbcvel(0:1,1:3,3) = 'P','P', 'P','P', 'D','D'
+cbcpre(0:1,1:3)   = 'P','P', 'P','P', 'N','N'
+bcvel(0:1,1:3,1) = 0.,0., 0.,0., 0.,0.
+bcvel(0:1,1:3,2) = 0.,0., 0.,0., 0.,0.
+bcvel(0:1,1:3,3) = 0.,0., 0.,0., 0.,0.
+bcpre(0:1,1:3)   = 0.,0., 0.,0., 0.,0.
+bforce(1:3) = 0., 0., 0.
+is_forced(1:3) = T, F, F
+velf(1:3) = 1., 0., 0.
+dims(1:2) = 2, 2, ipencil_axis = 1
+
+/
+
+&numerics
+is_impdiff = F, is_impdiff_1d = F
+/

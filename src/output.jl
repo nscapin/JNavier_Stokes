@@ -1,7 +1,28 @@
-# field outputs (profiles, slices, 3D fields): the lists below are the defaults; add or remove entries in a case script instead of editing the source, e.g.
-#   push!(out.profiles, Profile("umean_y", s -> s.u, 2, :c))
+# # Field outputs
+#
+# Three kinds of output, each written when its own interval (`iout1d`, `iout2d`, `iout3d`, in steps)
+# or period (`tout1d`, `tout2d`, `tout3d`, in time) of the input is due:
+#
+# - profiles: plane averages along one direction, text files `<name>_fld_<step>.out` with two columns
+#   (coordinate, average);
+# - slices: one plane of a field, raw binary `<name>_fld_<step>.bin`;
+# - 3D fields: a structured subset `lo:nskip:hi` of a field (the whole field by default), raw binary.
+#
+# Every binary file gets a line in a log file (file name, variable name, `lo`, `hi`, `nskip`, time,
+# step) so that a post-processing script can find and read it. The lists of an `Output` start with the
+# defaults below; a case script adds or removes entries instead of editing the source, e.g.
+#
+#     push!(out.profiles, Profile("umean_y", s -> s.u.x, 2, :c))
 
-struct Profile        # plane average along idir (write_profile); z: :c or :f coordinates in z
+# ## Output descriptions
+#
+# `get` returns the array to write, given the `Sim`. A `Profile` averages over the planes normal to
+# `idir`; `z` says whether the $z$ coordinates written are those of the cell centres (`:c`) or faces
+# (`:f`), `dz` which spacing weights the average. A `Slice` is the plane `inorm = islice(ng)`, a
+# `Field3d` the subset `lo:nskip:hi(ng)`; both take the global grid size so that the same entry works
+# for any resolution.
+
+struct Profile        # plane average along idir; z: :c or :f coordinates in z
     name::String; get::Function; idir::Int; z::Symbol; dz::Symbol
 end
 Profile(name, get, idir, z) = Profile(name, get, idir, z, z == :c ? :f : :c)
@@ -14,6 +35,9 @@ struct Field3d        # structured subset lo:nskip:hi of a field (out3d); hi com
     name::String; var::String; get::Function; lo::NTuple{3,Int}; hi::Function; nskip::NTuple{3,Int}; log::String
 end
 
+# The output component. With `defaults = false` the lists start empty and only the entries added by
+# the case are written.
+
 Base.@kwdef mutable struct Output <: Component
     profiles::Vector{Profile} = Profile[]
     slices::Vector{Slice} = Slice[]
@@ -21,19 +45,24 @@ Base.@kwdef mutable struct Output <: Component
     defaults::Bool = true
 end
 
+# ## Defaults
+#
+# Profiles along $z$ of the three velocity components (and of scalar 1 if there are scalars), slices
+# at mid-$y$ and full 3D fields of velocity, pressure and every scalar.
+
 function setup!(c::Output, sim)
     c.defaults || return
     mid = ng -> max(1, ng[2] ÷ 2)
     full = ng -> ng
-    append!(c.profiles, [Profile("umean_z", s -> s.u, 3, :c, :f), Profile("vmean_z", s -> s.v, 3, :c, :f),
-                      Profile("wmean_z", s -> s.w, 3, :f, :c)])
+    append!(c.profiles, [Profile("umean_z", s -> s.u.x, 3, :c, :f), Profile("vmean_z", s -> s.u.y, 3, :c, :f),
+                      Profile("wmean_z", s -> s.u.z, 3, :f, :c)])
     sim.prm.nscal > 0 && push!(c.profiles, Profile("scal_01_mean", s -> scalar(s, 1), 3, :c, :c))
     log2 = "log_visu_2d_slice_1.out"
-    append!(c.slices, [Slice("vex_slice", "Velocity_X", s -> s.u, 2, mid, log2), Slice("vey_slice", "Velocity_Y", s -> s.v, 2, mid, log2),
-                      Slice("vez_slice", "Velocity_Z", s -> s.w, 2, mid, log2), Slice("pre_slice", "Pressure_P", s -> s.p, 2, mid, log2)])
-    append!(c.volumes, [Field3d("vex", "Velocity_X", s -> s.u, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
-                      Field3d("vey", "Velocity_Y", s -> s.v, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
-                      Field3d("vez", "Velocity_Z", s -> s.w, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
+    append!(c.slices, [Slice("vex_slice", "Velocity_X", s -> s.u.x, 2, mid, log2), Slice("vey_slice", "Velocity_Y", s -> s.u.y, 2, mid, log2),
+                      Slice("vez_slice", "Velocity_Z", s -> s.u.z, 2, mid, log2), Slice("pre_slice", "Pressure_P", s -> s.p, 2, mid, log2)])
+    append!(c.volumes, [Field3d("vex", "Velocity_X", s -> s.u.x, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
+                      Field3d("vey", "Velocity_Y", s -> s.u.y, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
+                      Field3d("vez", "Velocity_Z", s -> s.u.z, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out"),
                       Field3d("pre", "Pressure_P", s -> s.p, (1, 1, 1), full, (1, 1, 1), "log_visu_3d.out")])
     for i in 1:sim.prm.nscal
         t = @sprintf("%03d", i)
@@ -42,13 +71,19 @@ function setup!(c::Output, sim)
     end
 end
 
+# ## Writing
+#
+# Called at startup and after every step; `output_due` (in `io.jl`) decides from the step and from the
+# time interval $[t_0, t_1]$ of the last step whether each kind of output is due. File names carry the
+# step number on seven digits.
+
 function output!(c::Output, sim, t0, t1, start)
     prm, g, dd = sim.prm, sim.g, sim.datadir
-    due(i, t) = is_output_due(sim.istep, i, t, t0, t1; start, restart = prm.restart)
+    due(i, t) = output_due(sim.istep, i, t, t0, t1; start, restart = prm.restart)
     num = @sprintf("%07d", sim.istep)
     if due(prm.iout1d, prm.tout1d)
         for o in c.profiles
-            write_profile(joinpath(dd, "$(o.name)_fld_$num.out"), o.get(sim), g, o.idir, o.z == :c ? g.zc_g : g.zf_g,
+            write_profile(joinpath(dd, "$(o.name)_fld_$num.out"), o.get(sim), g, o.idir, o.z == :c ? g.zc_glob : g.zf_glob,
                   o.dz == :f ? g.dzf : g.dzc)
         end
     end
@@ -66,6 +101,8 @@ function output!(c::Output, sim, t0, t1, start)
     end
 end
 
+# A binary subset and its line in the log file (written by the master task only).
+
 function log_output(dd, fbin, flog, var, A, g, lo_out, hi_out, nskip, sim)
     write_subset(joinpath(dd, fbin), A, g, lo_out, hi_out, nskip)
     ismaster(g.comm) || return
@@ -74,37 +111,21 @@ function log_output(dd, fbin, flog, var, A, g, lo_out, hi_out, nskip, sim)
     end
 end
 
-# plane average of A along idir (write_profile); z_g: global z coordinates (0:ng+1), dz: local spacing (0:n+1)
+# A profile is the average of $A$ over the planes normal to `idir`. Along $z$ the planes are averaged
+# with the uniform weight $\Delta x\,\Delta y/(L_x L_y)$; along $x$ or $y$ the weight includes the local
+# $\Delta z$, since the grid may be stretched in $z$. Each task sums its own part of every plane, in a
+# fixed order (the serial reduction of `@foreach`), and an `Allreduce` adds the parts.
+# `z_g` are the global $z$ coordinates (indices `0:ng+1`), `dz` the local spacing (indices `0:n+1`).
+
 function write_profile(fname, A, g, idir, z_g, dz)
     ng, n, lo, dl, l = g.ng, g.n, g.lo, g.dl, g.l
     p1d = zeros(ng[idir])
-    if idir == 3
-        r = dl[1]*dl[2]/(l[1]*l[2])
-        for k in 1:n[3]
-            s = 0.0
-            for j in 1:n[2], i in 1:n[1]
-                s += A[i+1, j+1, k+1]*r
-            end
-            p1d[lo[3]+k-1] = s
-        end
-    elseif idir == 2
-        r = dl[1]/(l[1]*l[3])
-        for j in 1:n[2]
-            s = 0.0
-            for k in 1:n[3], i in 1:n[1]
-                s += A[i+1, j+1, k+1]*dz[k+1]*r
-            end
-            p1d[lo[2]+j-1] = s
-        end
-    else
-        r = dl[2]/(l[2]*l[3])
-        for i in 1:n[1]
-            s = 0.0
-            for k in 1:n[3], j in 1:n[2]
-                s += A[i+1, j+1, k+1]*dz[k+1]*r
-            end
-            p1d[lo[1]+i-1] = s
-        end
+    w = idir == 3 ? dl[1]*dl[2]/(l[1]*l[2]) : dl[3 - idir]/(l[3 - idir]*l[3])
+    for q in 1:n[idir]
+        r = ntuple(d -> d == idir ? (q+1:q+1) : (2:n[d]+1), 3)
+        s = 0.0
+        @foreach reduction(+:s) r s += idir == 3 ? A[I]*w : A[I]*dz[k]*w
+        p1d[lo[idir]+q-1] = s
     end
     MPI.Allreduce!(p1d, +, g.comm)
     ismaster(g.comm) || return

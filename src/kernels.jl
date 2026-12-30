@@ -1,184 +1,146 @@
-# momentum, divergence, projection and pressure update
-# kernel index = grid index + 1 (one ghost layer); z metrics stored 0:n+1 -> 1:n+2
-# point functions, launched over a range; ParallelStencil's Threads loop does not vectorize them
+# # Kernels of the time step
+#
+# The pointwise work of one Runge-Kutta stage. Every kernel loops over a range `r` of array
+# indices, usually the interior of the local block (array index = grid index + 1, one ghost layer),
+# and uses the operators of `stencil.jl`.
+#
+# The momentum equation is advanced with the three-stage low-storage scheme
+#
+# $$
+# \mathbf u^{k} = \mathbf u^{k-1} + \gamma_k \Delta t\, \mathbf R^{k-1} + \zeta_k \Delta t\, \mathbf R^{k-2}
+#   + (\gamma_k + \zeta_k) \Delta t \left( \mathbf f - \nabla p^{k-1} \right),
+# $$
+#
+# where $\mathbf R$ holds advection and the explicit part of the diffusion, $\mathbf f$ the body
+# forces, and in the code `f1` $= \gamma_k \Delta t$, `f2` $= \zeta_k \Delta t$, `f12` $=$ `f1 + f2`.
+# The diffusion can be treated explicitly, or with a Crank-Nicolson average over the stage,
+# either in all three directions or in $z$ only. The mode is a type parameter, so each variant is
+# compiled without branches in the loop:
+#
+# - `Val(:exp)`: everything in `rhs`;
+# - `Val(:imp)`: advection in `rhs`, the full diffusion in `dif`;
+# - `Val(:imp1d)`: advection and the $x$, $y$ diffusion in `rhs`, the $z$ diffusion in `dif`.
 
-function launch!(f::F, r, args...) where F
-    ri, rj, rk = r
-    Threads.@threads for k in rk
-        for j in rj
-            @inbounds @simd ivdep for i in ri
-                f(args..., i, j, k)
+# ## Momentum
+#
+# `momentum_rhs!` evaluates, for each face component, the advection term (summed over the three
+# directions) and the diffusion split into a horizontal part `dh_x` and a vertical part `dz_x`,
+# then stores them according to the mode. The `stag` argument of `diffusion` is true along the
+# direction normal to the face (`dim_x == d`). All three components are computed before anything
+# is stored, so the loads and the stores form two separate groups in the vectorized loop.
+
+function momentum_rhs!(rhs, dif, u, m, nu, ::Val{M}, r) where M
+    @foreach r begin
+        @foreach_dimension begin           # all loads first, then the stores
+            a_x = -advection(u, m, I, dim_x, 1) - advection(u, m, I, dim_x, 2) - advection(u, m, I, dim_x, 3)
+            dh_x = diffusion(u.x, m, I, 1, dim_x == 1, nu) + diffusion(u.x, m, I, 2, dim_x == 2, nu)
+            dz_x = diffusion(u.x, m, I, 3, dim_x == 3, nu)
+        end
+        @foreach_dimension begin
+            if M === :exp
+                rhs.x[I] = a_x + dh_x + dz_x
+            elseif M === :imp
+                rhs.x[I] = a_x; dif.x[I] = dh_x + dz_x
+            else
+                rhs.x[I] = a_x + dh_x; dif.x[I] = dz_x
             end
         end
     end
 end
 
-# mode: Val(:exp) all explicit; Val(:imp) diffusion into dud; Val(:imp1d) only z diffusion into dud
-Base.@propagate_inbounds function momentum_rhs!(du, dv, dw, dud, dvd, dwd, u, v, w, dxi, dyi, dzci, dzfi, rdzm, rdzp, visc,
-                                              ::Val{M}, i, j, k) where M
-    u_ccm = u[i, j, k-1]; u_pcm = u[i+1, j, k-1]; u_cpm = u[i, j+1, k-1]
-    u_cmc = u[i, j-1, k]; u_pmc = u[i+1, j-1, k]; u_mcc = u[i-1, j, k]
-    u_ccc = u[i, j, k];   u_pcc = u[i+1, j, k];   u_mpc = u[i-1, j+1, k]
-    u_cpc = u[i, j+1, k]; u_cmp = u[i, j-1, k+1]; u_mcp = u[i-1, j, k+1]; u_ccp = u[i, j, k+1]
-    v_ccm = v[i, j, k-1]; v_pcm = v[i+1, j, k-1]; v_cpm = v[i, j+1, k-1]
-    v_cmc = v[i, j-1, k]; v_pmc = v[i+1, j-1, k]; v_mcc = v[i-1, j, k]
-    v_ccc = v[i, j, k];   v_pcc = v[i+1, j, k];   v_mpc = v[i-1, j+1, k]
-    v_cpc = v[i, j+1, k]; v_cmp = v[i, j-1, k+1]; v_mcp = v[i-1, j, k+1]; v_ccp = v[i, j, k+1]
-    w_ccm = w[i, j, k-1]; w_pcm = w[i+1, j, k-1]; w_cpm = w[i, j+1, k-1]
-    w_cmc = w[i, j-1, k]; w_pmc = w[i+1, j-1, k]; w_mcc = w[i-1, j, k]
-    w_ccc = w[i, j, k];   w_pcc = w[i+1, j, k];   w_mpc = w[i-1, j+1, k]
-    w_cpc = w[i, j+1, k]; w_cmp = w[i, j-1, k+1]; w_mcp = w[i-1, j, k+1]; w_ccp = w[i, j, k+1]
-    dzci_c = dzci[k]; dzci_m = dzci[k-1]; dzfi_c = dzfi[k]; dzfi_p = dzfi[k+1]
-    rm = rdzm[k]; rp = rdzp[k]
+# `rk_stage!` is the update above, with the old pressure gradient on the face and the constant body
+# force `bf`. With `buoy = (s, gravity, beta)` it adds the Boussinesq buoyancy $-\beta s\, \mathbf g$,
+# with the scalar $s$ averaged from the two cells sharing the face. With implicit diffusion
+# (`IMP`) the diffusion of $\mathbf u^{k-1}$ is added with the full weight `f12`; half of it is
+# removed again in `helmholtz_rhs!`.
 
-    dudxp = (u_pcc - u_ccc)*dxi;    dudxm = (u_ccc - u_mcc)*dxi
-    dudyp = (u_cpc - u_ccc)*dyi;    dudym = (u_ccc - u_cmc)*dyi
-    dudzp = (u_ccp - u_ccc)*dzci_c; dudzm = (u_ccc - u_ccm)*dzci_m
-    uuip = 0.25*(u_ccc + u_pcc)*u_pcc; uuim = 0.25*(u_ccc + u_mcc)*u_mcc
-    vujp = 0.25*(v_ccc + v_pcc)*u_cpc; vujm = 0.25*(v_cmc + v_pmc)*u_cmc
-    wukp = 0.25*(w_ccc + w_pcc)*u_ccp; wukm = 0.25*(w_ccm + w_pcm)*u_ccm
-    dudtd_xy = visc*(dudxp - dudxm)*dxi + visc*(dudyp - dudym)*dyi
-    dudtd_z  = visc*(dudzp - dudzm)*dzfi_c
-    dudt     = -(uuip - uuim)*dxi - (vujp - vujm)*dyi - (wukp - wukm)*dzfi_c
-
-    dvdxp = (v_pcc - v_ccc)*dxi;    dvdxm = (v_ccc - v_mcc)*dxi
-    dvdyp = (v_cpc - v_ccc)*dyi;    dvdym = (v_ccc - v_cmc)*dyi
-    dvdzp = (v_ccp - v_ccc)*dzci_c; dvdzm = (v_ccc - v_ccm)*dzci_m
-    uvip = 0.25*(u_ccc + u_cpc)*v_pcc; uvim = 0.25*(u_mcc + u_mpc)*v_mcc
-    vvjp = 0.25*(v_ccc + v_cpc)*v_cpc; vvjm = 0.25*(v_ccc + v_cmc)*v_cmc
-    wvkp = 0.25*(w_ccc + w_cpc)*v_ccp; wvkm = 0.25*(w_ccm + w_cpm)*v_ccm
-    dvdtd_xy = visc*(dvdxp - dvdxm)*dxi + visc*(dvdyp - dvdym)*dyi
-    dvdtd_z  = visc*(dvdzp - dvdzm)*dzfi_c
-    dvdt     = -(uvip - uvim)*dxi - (vvjp - vvjm)*dyi - (wvkp - wvkm)*dzfi_c
-
-    dwdxp = (w_pcc - w_ccc)*dxi;    dwdxm = (w_ccc - w_mcc)*dxi
-    dwdyp = (w_cpc - w_ccc)*dyi;    dwdym = (w_ccc - w_cmc)*dyi
-    dwdzp = (w_ccp - w_ccc)*dzfi_p; dwdzm = (w_ccc - w_ccm)*dzfi_c
-    uwip = 0.25*(rm*u_ccc + rp*u_ccp)*w_pcc; uwim = 0.25*(rm*u_mcc + rp*u_mcp)*w_mcc
-    vwjp = 0.25*(rm*v_ccc + rp*v_ccp)*w_cpc; vwjm = 0.25*(rm*v_cmc + rp*v_cmp)*w_cmc
-    wwkp = 0.25*(w_ccc + w_ccp)*w_ccp;       wwkm = 0.25*(w_ccc + w_ccm)*w_ccm
-    dwdtd_xy = visc*(dwdxp - dwdxm)*dxi + visc*(dwdyp - dwdym)*dyi
-    dwdtd_z  = visc*(dwdzp - dwdzm)*dzci_c
-    dwdt     = -(uwip - uwim)*dxi - (vwjp - vwjm)*dyi - (wwkp - wwkm)*dzci_c
-
-    if M === :exp
-        du[i, j, k] = dudt + dudtd_xy + dudtd_z
-        dv[i, j, k] = dvdt + dvdtd_xy + dvdtd_z
-        dw[i, j, k] = dwdt + dwdtd_xy + dwdtd_z
-    elseif M === :imp
-        du[i, j, k] = dudt; dud[i, j, k] = dudtd_xy + dudtd_z
-        dv[i, j, k] = dvdt; dvd[i, j, k] = dvdtd_xy + dvdtd_z
-        dw[i, j, k] = dwdt; dwd[i, j, k] = dwdtd_xy + dwdtd_z
-    else
-        du[i, j, k] = dudt + dudtd_xy; dud[i, j, k] = dudtd_z
-        dv[i, j, k] = dvdt + dvdtd_xy; dvd[i, j, k] = dvdtd_z
-        dw[i, j, k] = dwdt + dwdtd_xy; dwd[i, j, k] = dwdtd_z
+function rk_stage!(u, rhs, rhs0, dif, p, f1, f2, f12, bf, m, buoy, ::Val{IMP}, r) where IMP
+    @foreach r begin
+        @foreach_dimension begin
+            u.x[I] = u.x[I] + f1*rhs.x[I] + f2*rhs0.x[I] + f12*(bf[dim_x] - hc(m, dim_x, I)*dfw(p, I, e_x))
+            buoy === nothing || (u.x[I] = u.x[I] - f12*buoy[2][dim_x]*buoy[3]*0.5*(buoy[1][I + e_x] + buoy[1][I]))
+            IMP && (u.x[I] = u.x[I] + f12*dif.x[I])
+        end
     end
-    return
 end
 
-# without loop unswitching: buoyancy and the implicit part are added in separate statements
-# buoy: nothing or (s, gx, gy, gz, beta) (Boussinesq buoyancy of scalar 1)
-Base.@propagate_inbounds function rk_stage!(u, v, w, du, dv, dw, duo, dvo, dwo, dud, dvd, dwd, p,
-                                             f1, f2, f12, bfx, bfy, bfz, dxi, dyi, dzci, buoy, ::Val{I}, i, j, k) where I
-    u[i, j, k] = u[i, j, k] + f1*du[i, j, k] + f2*duo[i, j, k] + f12*(bfx - dxi*(p[i+1, j, k] - p[i, j, k]))
-    v[i, j, k] = v[i, j, k] + f1*dv[i, j, k] + f2*dvo[i, j, k] + f12*(bfy - dyi*(p[i, j+1, k] - p[i, j, k]))
-    w[i, j, k] = w[i, j, k] + f1*dw[i, j, k] + f2*dwo[i, j, k] + f12*(bfz - dzci[k]*(p[i, j, k+1] - p[i, j, k]))
-    if buoy !== nothing
-        s, gx, gy, gz, beta = buoy
-        u[i, j, k] = u[i, j, k] - f12*gx*beta*0.5*(s[i+1, j, k] + s[i, j, k])
-        v[i, j, k] = v[i, j, k] - f12*gy*beta*0.5*(s[i, j+1, k] + s[i, j, k])
-        w[i, j, k] = w[i, j, k] - f12*gz*beta*0.5*(s[i, j, k+1] + s[i, j, k])
+# Right-hand side of the Helmholtz equations of the implicit diffusion. With $D$ the implicit part
+# of the diffusion operator, the stage reads
+#
+# $$
+# \left(1 - \tfrac12 \Delta t_k D\right) \mathbf u^{*} = \mathbf u^{k-1} + \dots + \tfrac12 \Delta t_k D \mathbf u^{k-1},
+# $$
+#
+# with $\Delta t_k$ = `f12`; after `rk_stage!` it only remains to take away half of $\Delta t_k D \mathbf u^{k-1}$.
+# The bulk forcing `f` (one constant per component) is added here too.
+
+function helmholtz_rhs!(u, dif, f12, f, r)
+    @foreach_face r u.x[I] = (u.x[I] - 0.5*f12*dif.x[I]) + f[dim_x]
+end
+
+# ## Pressure projection
+#
+# The correction $\phi$ solves $\nabla^2 \phi = \nabla \cdot \mathbf u^* / \Delta t_k$, with `dti`
+# $= 1/\Delta t_k$. Then $\mathbf u^k = \mathbf u^* - \Delta t_k \nabla \phi$.
+
+divergence!(phi, u, dti, m, r) = @foreach r phi[I] = divergence(u, m, I)*dti
+
+# `project!` is also called on ranges that include the ghost layers; the test on `I[dim_x]` skips
+# the last layer normal to each face component, where `phi[I + e_x]` does not exist.
+
+function project!(u, phi, dt, m, r)
+    @foreach_face r I[dim_x] < size(phi, dim_x) && (u.x[I] = u.x[I] - dt*hc(m, dim_x, I)*dfw(phi, I, e_x))
+end
+
+# With explicit diffusion the pressure is simply $p^k = p^{k-1} + \phi$. With implicit diffusion,
+# the pressure that goes with the Crank-Nicolson stage is
+# $p^k = p^{k-1} + \phi + \alpha \nabla^2 \phi$, with `alpha` $= -\tfrac12 \nu \Delta t_k$; for the
+# $z$-only scheme (`oned`) the Laplacian has only its $z$ part.
+
+function pressure_update!(p, phi, r)
+    @foreach r p[I] = p[I] + phi[I]
+end
+
+function pressure_update_imp!(p, phi, m, alpha, oned, r)
+    @foreach r begin
+        lap = 0.0
+        oned || @foreach_dimension x|y lap += diffusion(phi, m, I, dim_x, false, 1.0)
+        p[I] = p[I] + phi[I] + alpha*(lap + diffusion(phi, m, I, dim_z, false, 1.0))
     end
-    if I
-        u[i, j, k] = u[i, j, k] + f12*dud[i, j, k]
-        v[i, j, k] = v[i, j, k] + f12*dvd[i, j, k]
-        w[i, j, k] = w[i, j, k] + f12*dwd[i, j, k]
+end
+
+# ## Scalars
+#
+# The same steps for a cell-centred scalar $s$ with diffusivity `alpha`: right-hand side split by
+# mode (`ds` explicit, `dsd` the implicit diffusion), the stage update with a constant source
+# `src`, and the right-hand side of the Helmholtz equation.
+
+function scalar_rhs!(ds, dsd, u, s, m, alpha, ::Val{M}, r) where M
+    @foreach r begin
+        a = 0.0; dh = 0.0
+        @foreach_dimension a += advection_cell(s, u, m, I, dim_x)
+        @foreach_dimension x|y dh += diffusion(s, m, I, dim_x, false, alpha)
+        dz = diffusion(s, m, I, dim_z, false, alpha)
+        if M === :exp
+            ds[I] = a + dh + dz
+        elseif M === :imp
+            ds[I] = a; dsd[I] = dh + dz
+        else
+            ds[I] = a + dh; dsd[I] = dz
+        end
     end
-    return
 end
 
-# right-hand side of the Helmholtz equations, with the bulk forcing
-Base.@propagate_inbounds function helmholtz_rhs!(u, v, w, dud, dvd, dwd, f12, fu, fv, fw, i, j, k)
-    u[i, j, k] = (u[i, j, k] - 0.5*f12*dud[i, j, k]) + fu
-    v[i, j, k] = (v[i, j, k] - 0.5*f12*dvd[i, j, k]) + fv
-    w[i, j, k] = (w[i, j, k] - 0.5*f12*dwd[i, j, k]) + fw
-    return
-end
-
-Base.@propagate_inbounds function divergence!(pp, u, v, w, dti, dtidxi, dtidyi, dzfi, i, j, k)
-    pp[i, j, k] = (w[i, j, k] - w[i, j, k-1])*dti*dzfi[k] +
-                  (v[i, j, k] - v[i, j-1, k])*dtidyi +
-                  (u[i, j, k] - u[i-1, j, k])*dtidxi
-    return
-end
-
-# velocity also corrected in the halos covered by pp
-Base.@propagate_inbounds function project!(u, v, w, pp, fi, fj, dt, dzci, i, j, k)
-    nx, ny, nz = size(pp)
-    i < nx && (u[i, j, k] = u[i, j, k] - fi*(pp[i+1, j, k] - pp[i, j, k]))
-    j < ny && (v[i, j, k] = v[i, j, k] - fj*(pp[i, j+1, k] - pp[i, j, k]))
-    k < nz && (w[i, j, k] = w[i, j, k] - dt*dzci[k]*(pp[i, j, k+1] - pp[i, j, k]))
-    return
-end
-
-Base.@propagate_inbounds function pressure_update!(p, pp, i, j, k)
-    p[i, j, k] = p[i, j, k] + pp[i, j, k]
-    return
-end
-
-Base.@propagate_inbounds function pressure_update_imp!(p, pp, dxi, dyi, dzci, dzfi, alpha, oned, i, j, k)
-    lap = 0.0
-    if !oned
-        lap = lap + (pp[i+1, j, k] - 2*pp[i, j, k] + pp[i-1, j, k])*(dxi^2) +
-                    (pp[i, j+1, k] - 2*pp[i, j, k] + pp[i, j-1, k])*(dyi^2)
+function scalar_stage!(s, ds, dso, dsd, f1, f2, f12, src, ::Val{IMP}, r) where IMP
+    @foreach r begin
+        s[I] = s[I] + f1*ds[I] + f2*dso[I] + f12*src
+        IMP && (s[I] = s[I] + f12*dsd[I])
     end
-    lap = lap + ((pp[i, j, k+1] - pp[i, j, k])*dzci[k] - (pp[i, j, k] - pp[i, j, k-1])*dzci[k-1])*dzfi[k]
-    p[i, j, k] = p[i, j, k] + pp[i, j, k] + alpha*lap
-    return
 end
 
-# scalar advection-diffusion, modes as momentum_rhs!
-Base.@propagate_inbounds function scalar_rhs!(ds, dsd, u, v, w, s, dxi, dyi, dzci, dzfi, alpha, ::Val{M}, i, j, k) where M
-    usim = 0.5*(s[i-1, j, k] + s[i, j, k])*u[i-1, j, k]
-    usip = 0.5*(s[i+1, j, k] + s[i, j, k])*u[i, j, k]
-    vsjm = 0.5*(s[i, j-1, k] + s[i, j, k])*v[i, j-1, k]
-    vsjp = 0.5*(s[i, j+1, k] + s[i, j, k])*v[i, j, k]
-    wskm = 0.5*(s[i, j, k-1] + s[i, j, k])*w[i, j, k-1]
-    wskp = 0.5*(s[i, j, k+1] + s[i, j, k])*w[i, j, k]
-    dsdxp = (s[i+1, j, k] - s[i, j, k])*dxi;     dsdxm = (s[i, j, k] - s[i-1, j, k])*dxi
-    dsdyp = (s[i, j+1, k] - s[i, j, k])*dyi;     dsdym = (s[i, j, k] - s[i, j-1, k])*dyi
-    dsdzp = (s[i, j, k+1] - s[i, j, k])*dzci[k]; dsdzm = (s[i, j, k] - s[i, j, k-1])*dzci[k-1]
-    dsdt = dxi*(-usip + usim) + dyi*(-vsjp + vsjm) + dzfi[k]*(-wskp + wskm)
-    d_xy = (dsdxp - dsdxm)*alpha*dxi + (dsdyp - dsdym)*alpha*dyi
-    d_z  = (dsdzp - dsdzm)*alpha*dzfi[k]
-    if M === :exp
-        ds[i, j, k] = dsdt + d_xy + d_z
-    elseif M === :imp
-        ds[i, j, k] = dsdt; dsd[i, j, k] = d_xy + d_z
-    else
-        ds[i, j, k] = dsdt + d_xy; dsd[i, j, k] = d_z
-    end
-    return
-end
+# Small helpers: the Helmholtz right-hand side of a scalar, a constant added everywhere, and a
+# profile in $z$ (indexed by the array index `k`) added with the factor `c`.
 
-Base.@propagate_inbounds function scalar_stage!(s, ds, dso, dsd, f1, f2, f12, src, ::Val{I}, i, j, k) where I
-    s[i, j, k] = s[i, j, k] + f1*ds[i, j, k] + f2*dso[i, j, k] + f12*src
-    I && (s[i, j, k] = s[i, j, k] + f12*dsd[i, j, k])
-    return
-end
-
-Base.@propagate_inbounds function helmholtz_rhs_scalar!(s, dsd, f12, i, j, k)
-    s[i, j, k] = s[i, j, k] - 0.5*f12*dsd[i, j, k]
-    return
-end
-
-Base.@propagate_inbounds function add_const!(a, c, i, j, k)
-    a[i, j, k] = a[i, j, k] + c
-    return
-end
-
-Base.@propagate_inbounds function add_profile_z!(a, c, prof, i, j, k)
-    a[i, j, k] = a[i, j, k] + c*prof[k]
-    return
-end
+helmholtz_rhs_scalar!(s, dsd, f12, r) = @foreach r s[I] = s[I] - 0.5*f12*dsd[I]
+add_const!(a, c, r) = @foreach r a[I] = a[I] + c
+add_profile_z!(a, c, prof, r) = @foreach r a[I] = a[I] + c*prof[k]

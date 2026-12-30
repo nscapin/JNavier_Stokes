@@ -23,53 +23,132 @@ The numerics are taken from [CaNS](https://github.com/CaNS-World/CaNS) (P. Costa
 - Pencil (2D) domain decomposition: halos with ImplicitGlobalGrid, transposes with PencilArrays,
   stencils as point kernels (ParallelStencil kept for the GPU backend).
 
-## Structure
+## How a run is organised
 
-The two parents are combined like this:
-
-| from CaNS | from Basilisk |
-|---|---|
-| one fixed time step, always in the same order | features added as components that hook into that step |
-| plain namelist input, one group per feature | each component reads its own group, with defaults |
-| well-defined input and output files | outputs declared in lists that a case script can edit |
-| | every case is a folder with its own check; one command runs them all |
-| | one command packs a failing run for a bug report |
-
-No global state: a run is a `Sim` object holding parameters, grid, solvers, fields, components and
-clock, so several runs can share one process.
-
-**Components** (`src/components.jl`) are structs that implement only the hooks they need, at fixed
-points of the step:
+A run is one object, `Sim`, holding the parameters, the grid, the solvers, the fields
+(`sim.u.x`, `sim.u.y`, `sim.u.z`, `sim.p`), the clock and a list of *components*. There is no
+global state. The core (momentum, projection, boundary conditions) always runs; everything
+optional (scalars, outputs, user additions) is a component, a struct with methods for the hooks it
+needs, each called at a fixed point:
 
 ```
-setup!  check  initial!  io_fields  bound!  output!
-step_begin!  substep!  buoyancy  step_end!  log_step!  max_diffusivity  finalize!
+Sim(input)       read the namelist, build grid and solvers        -> setup!  check  max_diffusivity
+start!(sim)      initial condition or checkpoint                  -> initial!  bound!  output!
+advance!(sim)    one time step (repeated until the run is over)
+                   before the Runge-Kutta stages                  -> step_begin!
+                   each of the 3 stages: momentum, projection     -> substep!  buoyancy
+                   after the stages                               -> step_end!
+                   logs, outputs, checkpoints                     -> log_step!  output!  io_fields
+finish!(sim)     final outputs                                    -> finalize!
 ```
 
-Scalars (`src/scalars.jl`) and field output (`src/output.jl`) are components themselves. Fields
-listed by `io_fields` go into checkpoints automatically.
+`run!(sim)` is `start!`, then `advance!` until it returns `true`, then `finish!`. The same three
+calls are what the C interface exposes (below).
 
-**Input.** Each component reads its own namelist group with `param(nml, group, key, default)`.
-A key that nobody reads is an error. Adding a feature therefore adds a group, and existing inputs
-stay valid.
+### Example: a component
 
-**A case script** (optional `run.jl` in the case folder):
+This component writes the sum of $u_x^2/2 + u_y^2/2 + u_z^2/2$ over all faces every `every` steps. It reads
+its own group of the input file; a key that no component reads is an error, so a typo does not go
+unnoticed.
 
 ```julia
-using JNavierStokes
-struct Probe <: Component; io::IO end
-JNavierStokes.log_step!(c::Probe, sim) = println(c.io, sim.time, " ", sim.dt)
+using JNavierStokes, MPI
+import JNavierStokes: setup!, step_end!, finalize!
 
-out = Output()                                        # default outputs
-push!(out.profiles, Profile("umean_y", s -> s.u, 2, :c))
-run!(Sim("input.nml"; components = [Probe(open("probe.out", "w"))], output = out))
+mutable struct Energy <: Component
+    every::Int
+    io::Union{IO,Nothing}
+end
+Energy() = Energy(1, nothing)
+
+function setup!(c::Energy, sim)
+    c.every = param(sim.nml, "energy", "every", 1)       # &energy every = 10 /
+    MPI.Comm_rank(sim.g.comm) == 0 && (c.io = open(joinpath(sim.datadir, "energy.out"), "w"))
+end
+
+function step_end!(c::Energy, sim)
+    sim.istep % c.every == 0 || return
+    u, e = sim.u, 0.0
+    @foreach reduction(+:e) interior(sim.g) begin
+        @foreach_dimension e += 0.5*u.x[I]^2
+    end
+    e = MPI.Allreduce(e, +, sim.g.comm)
+    c.io === nothing || println(c.io, sim.time, " ", e)
+end
+
+finalize!(c::Energy, sim) = c.io === nothing || close(c.io)
+
+run!(Sim("input.nml"; components = [Energy()]))
 ```
+
+Scalars (`src/scalars.jl`) and field outputs (`src/output.jl`) are written the same way. Fields
+returned by `io_fields` are saved in checkpoints and read back on restart.
+
+### Loops
+
+Loops over the grid are written with iterators in the spirit of Basilisk (`src/stencil.jl`). A
+range `r` is a tuple of index ranges `(ri, rj, rk)`; inside the body `i, j, k` and
+`I = CartesianIndex(i, j, k)` are defined. The loop along x is vectorised, threads go to the outer
+loop.
+
+```julia
+@foreach r begin                       # every cell of r
+    p[I] = p[I] + phi[I]
+end
+
+@foreach_dimension begin               # written for x, repeated for y and z (_x -> _y -> _z, .x -> .y -> .z)
+    f_x = u.x[I + e_x] - u.x[I]
+end
+
+@foreach_face r begin                  # the three face components in one pass
+    u.x[I] = u.x[I] - dt*hc(m, dim_x, I)*dfw(phi, I, e_x)
+end
+
+@foreach x|y r begin                   # only the loops along x and y, k from the enclosing code
+    p[i, j, k] = 0.0
+end
+
+@foreach_dimension x|y begin           # only the x and y copies
+    lap += diffusion(phi, m, I, dim_x, false, 1.0)
+end
+
+@foreach reduction(+:s) r begin        # serial, fixed order: the result does not depend on threads
+    s += a[I]
+end
+```
+
+`foreach_boundary(f, g)` calls `f(d, side)` for the physical boundaries owned by this task.
+
+### Calling the solver from other languages
+
+`capi/` builds `libjns.so`, a C library with `jns_init`, `jns_step`, `jns_time`, `jns_istep`,
+`jns_field` and `jns_finalize` (see `capi/jns.h` and `src/capi.jl`). A program in C, Fortran or
+any language that calls C starts MPI, hands over a communicator and advances the run step by step,
+reading the fields in place. `capi/driver.c` is an example; its results are bitwise identical to
+a run from Julia.
+
+```
+cd capi && make
+cd <case> && JULIA_PROJECT=<repo> mpirun -n 4 <repo>/capi/driver input.nml
+```
+
+C drivers must be compiled with `-fPIC`, as in `capi/Makefile`.
+
+### Literate sources
+
+Source files and case checks are literate documents, as in Basilisk: the top-level `# ` comments
+are markdown, equations included, and the rest is code. `julia bin/show.jl src/poisson.jl` renders
+a file as a page in the browser (`julia bin/show.jl src cases` for an index of all files). The page
+is made in a temporary folder; nothing is generated in the repository.
 
 ## Layout
 
 ```
-src/            solver: grid, poisson, kernels, bc, io, sim; components: scalars, forcing, output
+src/            solver: stencil (iterators, operators), grid, poisson, kernels, bc, io, sim;
+                components: scalars, forcing, output; capi (C interface)
 bin/jns.jl      julia --project bin/jns.jl input.nml
+bin/show.jl     julia bin/show.jl src/poisson.jl: a source file as a page
+capi/           libjns.c, jns.h, driver.c, Makefile
 cases/<name>/   input.nml, check.jl (and optionally run.jl, ref.txt)
 test/           runtests.jl (runner), Checks.jl (helpers for check.jl)
 ```
@@ -105,20 +184,9 @@ value (`compare`) or with `ref.txt` (`regress`), and optionally `NP`, the number
 | tgv3d | Taylor–Green vortex at Re = 1600, regression | 1e-10 |
 | restart | n steps vs n/2 + restart + n/2 | bitwise |
 
-## Status (2026-12-30)
+## Next steps
 
-Verified against CaNS run side by side on the same inputs, fields equal to round-off (~1e-14):
+- GPU backend.
+- Timing on clusters.
 
-- velocity and pressure for every boundary-condition family, with explicit, implicit and
-  z-implicit diffusion, on 1 and 4 processes;
-- scalars, scalar forcing and sources, Boussinesq buoyancy, scalar initial conditions;
-- constant bulk velocity and wall-shear forcing;
-- checkpoints and restart, in both directions between the two codes and across process layouts.
-
-Not verified yet: profile/slice/3D output files and their time-based periods, the natural-grid
-option, y-pencil layouts (z-pencils checked on one case).
-
-Not available: the parallel tridiagonal (z-decomposed) Poisson variant, and decompositions that
-do not divide the grid evenly.
-
-Next: GPU backend (CUDA), transposes performance, timing on clusters.
+This project is at an initial stage and should not be used now for large runs.
