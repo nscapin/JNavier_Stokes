@@ -1,8 +1,8 @@
-# JNavierStokes: the sources as pages
+# JuNS: the sources as pages
 
 Made by `bin/make_docs.sh` from the `.jl` files, which hold the text: edit those, not these pages.
 
-- [`src/JNavierStokes.jl`](src/JNavierStokes.md)
+- [`src/JuNS.jl`](src/JuNS.md)
 - [`src/bc.jl`](src/bc.md)
 - [`src/capi.jl`](src/capi.md)
 - [`src/components.jl`](src/components.md)

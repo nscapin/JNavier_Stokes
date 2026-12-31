@@ -38,10 +38,9 @@ end
 # directions.
 function setup!(c::Scalars, sim)
     g, imp = sim.g, sim.prm.implicit
-    sz = g.n .+ 2
     c.s = map(c.tracers) do t
         cbc, bc = scalar_bc(t.bc)
-        Scalar(@zeros(sz...), @zeros(sz...), @zeros(sz...), imp ? @zeros(sz...) : nothing,
+        Scalar(zero(sim.p), zero(sim.p), zero(sim.p), imp ? zero(sim.p) : nothing,
                t.κ, t.init, BC(cbc, bc), t.source, t.mean !== nothing, something(t.mean, 0.0), 0.0,
                imp ? Solver(sim.pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, cbc, bc, ('c', 'c', 'c')) : nothing)
     end

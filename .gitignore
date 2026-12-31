@@ -36,3 +36,4 @@ test/reports/
 capi/libjns.so
 capi/driver
 examples/*/Manifest.toml
+test/gpu/env/

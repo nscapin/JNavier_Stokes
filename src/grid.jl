@@ -97,8 +97,8 @@ end
 # local slices (`dzc`, ..., indices $0:n+1$ of this task) and the global arrays (`*_glob`,
 # $0:n_z+1$), which the Poisson and Helmholtz solvers and the output need. `hzc`, `hzf`, `wzm`,
 # `wzp` are copies on the compute device (CPU or GPU array type) for the kernels. `vol_c` and
-# `vol_f` are the cell volumes divided by the domain volume, for $w$ (width $\Delta z^c$) and
-# for the other fields (width $\Delta z^f$). `edge[ib, d]` tells whether this task touches the
+# `vol_f`, also on the device, are the cell volumes divided by the domain volume, for $w$ (width
+# $\Delta z^c$) and for the other fields (width $\Delta z^f$). `edge[ib, d]` tells whether this task touches the
 # lower (`ib = 1`) or upper (`ib = 2`) boundary in direction `d`; `drc`, `drf` are the distances
 # used to mirror cell-centred and face values across that boundary (see `ghost_distance`).
 struct Grid{V}
@@ -110,7 +110,7 @@ struct Grid{V}
     hzc_glob::Vector{Float64}; hzf_glob::Vector{Float64}
     xc_glob::Vector{Float64}; xf_glob::Vector{Float64}; yc_glob::Vector{Float64}; yf_glob::Vector{Float64}
     hzc::V; hzf::V; wzm::V; wzp::V                      # device copies for the kernels
-    vol_c::Vector{Float64}; vol_f::Vector{Float64}
+    vol_c::V; vol_f::V
     edge::Matrix{Bool}
     drc::Matrix{NTuple{2,Float64}}; drf::Matrix{NTuple{2,Float64}}
     bc_vel::NTuple{3,BC}; bc_p::BC                          # boundary conditions of u, v, w and p
@@ -176,10 +176,9 @@ function Grid(prm, comm = MPI.COMM_WORLD)
     drc = [ghost_distance(n[d], ib - 1, true,  d < 3 ? ds[d] : dzc) for ib in 1:2, d in 1:3]
     drf = [ghost_distance(n[d], ib - 1, false, d < 3 ? ds[d] : dzf) for ib in 1:2, d in 1:3]
     topo = MPITopology{2}(MPI.Cart_sub(comm, [d != ipa for d in 1:3]))
-    dev(x) = Data.Array(x)
     Grid(ng, n, lo, hi, l, dl, hl, ipa, dims, per, dzc, dzf, zc, zf,
          dzc_glob, dzf_glob, zc_glob, zf_glob, dzc_glob .^ (-1), dzf_glob .^ (-1), xg(1, 0.5), xg(1, 0.0), xg(2, 0.5), xg(2, 0.0),
-         dev(hzc), dev(hzf), dev(wzm), dev(wzp), vol_c, vol_f, edge, drc, drf,
+         device(hzc), device(hzf), device(wzm), device(wzp), device(vol_c), device(vol_f), edge, drc, drf,
          ntuple(c -> BC(prm.ubc[:, :, c], prm.ubc_val[:, :, c], c), 3), BC(prm.pbc, prm.pbc_val), comm, topo)
 end
 

@@ -129,23 +129,24 @@ end
 # direction that is not split among tasks); the transforms need $x$-pencils for the $x$ transform,
 # $y$-pencils for the $y$ transform and $z$-pencils for the tridiagonal solve. `d` and `p2` are
 # work arrays of the Thomas algorithm in the $z$-pencil shape; `dx`, `p2x` have the shape of the
-# local field, for the $z$ solves of the implicit diffusion when $z$ is not split.
+# local field, for the $z$ solves of the implicit diffusion when $z$ is not split. All of them live
+# where the fields live, and so do the transposes and the tridiagonal solves.
 
-struct PencilWork{PX,PY,PZ}
+struct PencilWork{PX,PY,PZ,A}
     px::PX; py::PY; pz::PZ
     pencil_dir::Int
-    d::Array{Float64,3}; p2::Array{Float64,3}       # z-pencil shape
-    dx::Array{Float64,3}; p2x::Array{Float64,3}     # field shape, for z solves without transposes
+    d::A; p2::A         # z-pencil shape
+    dx::A; p2x::A       # field shape, for z solves without transposes
 end
 
 function PencilWork(topo, ng, pencil_dir = 1)
-    pen_x = Pencil(topo, ng, (2, 3))
+    pen_x = Pencil(MEM[], topo, ng, (2, 3))
     pen_y = Pencil(pen_x; decomp_dims = (1, 3))
     pen_z = Pencil(pen_x; decomp_dims = (1, 2))
     px, py, pz = (PencilArray{Float64}(undef, q) for q in (pen_x, pen_y, pen_z))
     pin = (px, py, pz)[pencil_dir]
-    PencilWork(px, py, pz, pencil_dir, zeros(size(parent(pz))), zeros(size(parent(pz))),
-               zeros(size(parent(pin))), zeros(size(parent(pin))))
+    z(a) = zerofield(size(parent(a)))
+    PencilWork(px, py, pz, pencil_dir, z(pz), z(pz), z(pin), z(pin))
 end
 
 # Copy the interior of a field into its own pencil and transpose to $x$-pencils (from $z$ the path
@@ -174,13 +175,18 @@ end
 # $2n - 1$. `rev` marks the DN case, done as ND on the reversed sequence; `nnface` marks a face field
 # with Neumann conditions on both sides, whose excluded last point is copied from its neighbour
 # after the backward transform.
+#
+# The plans act on `h = host(pencil)`: the pencil itself on the CPU, a host copy on a GPU. A device
+# transform (cuFFT and friends, with the cosine transforms done through complex FFTs) will replace
+# the copy.
 
-struct Axis{A,P}
-    arr::A; fwd::P; bwd::P
+struct Axis{H,A,P}
+    h::H; arr::A; fwd::P; bwd::P
     mixed::Bool; rev::Bool; nnface::Bool
 end
 
-function Axis(a, dim, bc, cf)
+function Axis(p, dim, bc, cf)
+    a = host(p)
     kf, kb, _, _, iexcl = fft_kinds(bc, cf)
     mixed = cf == 'f' && bc[1] != bc[2]
     n = size(a, dim)
@@ -191,7 +197,7 @@ function Axis(a, dim, bc, cf)
     else
         a
     end
-    Axis(arr, FFTW.plan_r2r!(arr, kf, dim; flags = FFTW.ESTIMATE),
+    Axis(a, arr, FFTW.plan_r2r!(arr, kf, dim; flags = FFTW.ESTIMATE),
          FFTW.plan_r2r!(arr, kb, dim; flags = FFTW.ESTIMATE),
          mixed, bc[1]*bc[2] == "DN", cf == 'f' && bc[1]*bc[2] == "NN")
 end
@@ -206,10 +212,10 @@ end
 # in $x$ and $y$, and along $z$ the spacings of the first and last unknowns (shifted by one for a
 # face field).
 
-struct Solver{W,AX,AY}
+struct Solver{W,AX,AY,L,V}
     w::W; ax::AX; ay::AY
-    lambdaxy::Matrix{Float64}
-    a::Vector{Float64}; b::Vector{Float64}; c::Vector{Float64}
+    lambdaxy::L                        # eigenvalues and tridiagonal coefficients, on the device
+    a::V; b::V; c::V
     norm::Float64
     rhsb::Matrix{Float64}              # (side, dir), added at the boundary planes
     cbc::Matrix{Char}; cf::NTuple{3,Char}
@@ -238,7 +244,8 @@ function Solver(w::PencilWork, ng, hl, hzc_glob, hzf_glob, cbc, bc, cf; singular
                 boundary_rhs(cbc[:, 2], bc[:, 2], (dl[2], dl[2]), (dl[2], dl[2]), cf[2]),
                 boundary_rhs(cbc[:, 3], bc[:, 3], dlc3, (dzf[2], dzf[n3+1]), cf[3]))
     q = cf[3] == 'f' && cbc[2, 3] != 'P' ? 1 : 0
-    Solver(w, ax, ay, lambdaxy, a, b, c, norm, rhsb, Matrix(cbc), cf, q, cbc[1, 3] == cbc[2, 3] == 'P', singular)
+    Solver(w, ax, ay, device(lambdaxy), device(a), device(b), device(c), norm, rhsb, Matrix(cbc), cf, q,
+           cbc[1, 3] == cbc[2, 3] == 'P', singular)
 end
 
 # The mixed Neumann/Dirichlet transform of a face field (a DCT-VIII) is obtained from a cosine
@@ -253,7 +260,7 @@ function fft_pre!(w, a, dim, fwd, rev)
     m = size(a, dim) - 1; nf = 2m + 1
     fill!(w, 0.0)
     if dim == 1
-        @foreach (1:m, axes(a, 2), axes(a, 3)) begin
+        @foreach host (1:m, axes(a, 2), axes(a, 3)) begin
             if fwd
                 ii = rev ? m - i + 1 : i
                 w[i, j, k] = a[ii, j, k]; w[nf-i+1, j, k] = -a[ii, j, k]
@@ -262,7 +269,7 @@ function fft_pre!(w, a, dim, fwd, rev)
             end
         end
     else
-        @foreach (axes(a, 1), 1:m, axes(a, 3)) begin
+        @foreach host (axes(a, 1), 1:m, axes(a, 3)) begin
             if fwd
                 jj = rev ? m - j + 1 : j
                 w[i, j, k] = a[i, jj, k]; w[i, nf-j+1, k] = -a[i, jj, k]
@@ -277,18 +284,20 @@ function fft_post!(a, w, dim, fwd, rev)
     m = size(a, dim) - 1
     if dim == 1
         r = (1:m, axes(a, 2), axes(a, 3))
-        @foreach y|z r begin
+        @foreach y|z host r begin
             @foreach x r fwd ? (a[i, j, k] = 0.5*w[2i, j, k]) : (a[rev ? m - i + 1 : i, j, k] = w[i, j, k])
             a[m+1, j, k] = fwd || !rev ? 0.0 : a[m, j, k]
         end
     else
         r = (axes(a, 1), 1:m, axes(a, 3))
-        @foreach r fwd ? (a[i, j, k] = 0.5*w[i, 2j, k]) : (a[i, rev ? m - j + 1 : j, k] = w[i, j, k])
-        @foreach x|z r a[i, m+1, k] = fwd || !rev ? 0.0 : a[i, m, k]
+        @foreach host r fwd ? (a[i, j, k] = 0.5*w[i, 2j, k]) : (a[i, rev ? m - j + 1 : j, k] = w[i, j, k])
+        @foreach x|z host r a[i, m+1, k] = fwd || !rev ? 0.0 : a[i, m, k]
     end
 end
 
-function transform!(ax::Axis, a, dim, fwd)
+transform!(ax::Axis, p, dim, fwd) = host!(a -> transform_host!(ax, a, dim, fwd), p, ax.h)
+
+function transform_host!(ax::Axis, a, dim, fwd)
     if ax.mixed
         fft_pre!(ax.arr, a, dim, fwd, ax.rev)
         (fwd ? ax.fwd : ax.bwd) * ax.arr
@@ -370,9 +379,10 @@ end
 # ## Thomas algorithm
 #
 # Tridiagonal solves along $z$ for all the columns $(i, j)$ at once, on the first `n` points, with
-# the right-hand side scaled by `norm` during the forward sweep. The loops are arranged with `i`
-# innermost, so each step of the sweep in `k` is a contiguous, vectorized row. `lam` is the
-# eigenvalue shift of each column (`nothing` for none).
+# the right-hand side scaled by `norm` during the forward sweep. Each column is one iteration of
+# `@foreach x|y`, with the whole sweep in `k` inside: on a GPU one thread per column, and
+# neighbouring threads read neighbouring memory at each `k`. `lam` is the eigenvalue shift of each
+# column (`nothing` for none).
 #
 # When the problem is singular (`pin`), the mode with zero eigenvalue is determined up to a
 # constant; its last equation is replaced by $\hat p_n = 0$.
@@ -390,54 +400,42 @@ function thomas!(p, n, a, b, c, lam, norm, d, p2, periodic, pin)
         return p
     end
     nn = periodic ? n - 1 : n
-    @foreach y r begin
-        @foreach x r begin
-            z = 1/(b[1] + lamv(lam, i, j))
-            d[i, j, 1] = c[1]*z
-            p[i, j, 1] = p[i, j, 1]*norm*z
-        end
+    @foreach x|y r begin
+        z = 1/(b[1] + lamv(lam, i, j))
+        d[i, j, 1] = c[1]*z
+        p[i, j, 1] = p[i, j, 1]*norm*z
         for k in 2:nn
-            @foreach x r begin
-                z = 1/(b[k] + lamv(lam, i, j) - a[k]*d[i, j, k-1])
-                d[i, j, k] = c[k]*z
-                p[i, j, k] = (p[i, j, k]*norm - a[k]*p[i, j, k-1])*z
-            end
+            z = 1/(b[k] + lamv(lam, i, j) - a[k]*d[i, j, k-1])
+            d[i, j, k] = c[k]*z
+            p[i, j, k] = (p[i, j, k]*norm - a[k]*p[i, j, k-1])*z
         end
-        pin && nn == n && n > 1 && @foreach x r lamv(lam, i, j) == 0 && (d[i, j, n] = 0.0; p[i, j, n] = 0.0)
+        pin && nn == n && n > 1 && lamv(lam, i, j) == 0 && (d[i, j, n] = 0.0; p[i, j, n] = 0.0)
         for k in nn-1:-1:1
-            @foreach x r p[i, j, k] = p[i, j, k] - d[i, j, k]*p[i, j, k+1]
+            p[i, j, k] = p[i, j, k] - d[i, j, k]*p[i, j, k+1]
         end
-    end
-    periodic || return p
-    # periodic: second solution with the corner terms as right-hand side, then the last unknown
-    @foreach y r begin
-        for k in 1:nn
-            @foreach x r p2[i, j, k] = 0.0
-        end
-        @foreach x r begin
+        if periodic          # second solution with the corner terms as right-hand side, then the last unknown
+            for k in 1:nn
+                p2[i, j, k] = 0.0
+            end
             p2[i, j, 1] = -a[1]
             p2[i, j, nn] = p2[i, j, nn] - c[nn]
             z = 1/(b[1] + lamv(lam, i, j))
             d[i, j, 1] = c[1]*z
             p2[i, j, 1] = p2[i, j, 1]*z
-        end
-        for k in 2:nn
-            @foreach x r begin
+            for k in 2:nn
                 z = 1/(b[k] + lamv(lam, i, j) - a[k]*d[i, j, k-1])
                 d[i, j, k] = c[k]*z
                 p2[i, j, k] = (p2[i, j, k] - a[k]*p2[i, j, k-1])*z
             end
-        end
-        for k in nn-1:-1:1
-            @foreach x r p2[i, j, k] = p2[i, j, k] - d[i, j, k]*p2[i, j, k+1]
-        end
-        @foreach x r begin
+            for k in nn-1:-1:1
+                p2[i, j, k] = p2[i, j, k] - d[i, j, k]*p2[i, j, k+1]
+            end
             p[i, j, nn+1] = pin && lamv(lam, i, j) == 0 ? 0.0 :
                 (p[i, j, nn+1]*norm - c[nn+1]*p[i, j, 1] - a[nn+1]*p[i, j, nn]) /
                 (b[nn+1] + lamv(lam, i, j) + c[nn+1]*p2[i, j, 1] + a[nn+1]*p2[i, j, nn])
-        end
-        for k in 1:nn
-            @foreach x r p[i, j, k] = p[i, j, k] + p2[i, j, k]*p[i, j, nn+1]
+            for k in 1:nn
+                p[i, j, k] = p[i, j, k] + p2[i, j, k]*p[i, j, nn+1]
+            end
         end
     end
     p

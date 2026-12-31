@@ -23,7 +23,7 @@ end
 # only (`oned`), the $z$ spacing does not restrict the time step and is left out.
 function min_spacing(g, oned)
     d = min(g.dl[1], g.dl[2])
-    oned || (d = min(d, minimum(1 ./ Array(g.hzf))))
+    oned || (d = min(d, minimum(1 ./ host(g.hzf))))
     MPI.Allreduce(d, min, g.comm)
 end
 
@@ -68,11 +68,11 @@ end
 # mean is the volume integral divided by the domain volume, so it measures the net flux through
 # the boundaries.
 function divergence_norms(g, u)
-    m = Metric(g)
+    m, dl = Metric(g), g.dl
     dmax = 0.0; dtot = 0.0
     @foreach reduction(max:dmax) reduction(+:dtot) interior(g) begin
         d = divergence(u, m, I)
-        dmax = max(dmax, abs(d)); dtot += d*g.dl[1]*g.dl[2]/hf(m, dim_z, I)
+        dmax = max(dmax, abs(d)); dtot += d*dl[1]*dl[2]/hf(m, dim_z, I)
     end
     MPI.Allreduce(dtot, +, g.comm)/prod(g.l), MPI.Allreduce(dmax, max, g.comm)
 end

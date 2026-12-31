@@ -8,7 +8,7 @@
 # is far from resolved, and there is no exact solution to compare with. The case is a regression test:
 # it guards the whole time step (advection, projection, decomposition) against unintended changes.
 
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (32, 32, 32), L = (2π, 2π, 2π), ν = 1/1600, init = :taylor_green,
           ranks = (2, 2), stop = (t = 5.0,))

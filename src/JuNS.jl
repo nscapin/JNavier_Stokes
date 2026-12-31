@@ -1,4 +1,4 @@
-# # JNavierStokes
+# # JuNS
 #
 # A solver for the incompressible Navier-Stokes equations
 #
@@ -12,15 +12,16 @@
 #
 # The domain is split in pencils over MPI tasks (ImplicitGlobalGrid for the halo exchanges,
 # PencilArrays for the transposes of the Poisson solver). The loops over the grid are written with the
-# `@foreach` macros of `stencil.jl`, threaded over the outer loops. All fields are 3D `Float64` arrays
+# `@foreach` macros of `stencil.jl`, threaded over the outer loops or run as KernelAbstractions kernels. All fields are 3D `Float64` arrays
 # with one ghost layer.
 
-module JNavierStokes
+module JuNS
 
-using MPI, ImplicitGlobalGrid, ParallelStencil, PencilArrays, FFTW, Printf
+using MPI, ImplicitGlobalGrid, PencilArrays, FFTW, Printf, Preferences
+import KernelAbstractions as KA
+import Adapt
+using KernelAbstractions: @kernel, @index
 import PencilArrays: transpose!
-
-@init_parallel_stencil(Threads, Float64, 3, inbounds = true)
 
 # The files in the order of their dependencies: setup and loop macros first, then grid, solvers and
 # kernels, the components, and last the `Sim` object that ties them together and its C interface.

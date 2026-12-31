@@ -3,7 +3,7 @@
 # A case is a Julia program. It builds a `Sim` from keyword arguments, may add events and
 # components, and runs it:
 #
-#     using JNavierStokes
+#     using JuNS
 #     sim = Sim(n = (32, 32, 32), L = (2π, 2π, 2π), ν = 1/1600, init = :taylor_green,
 #               stop = (t = 5.0,))
 #     event(sim; every = 10) do sim

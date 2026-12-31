@@ -16,7 +16,12 @@
 # - `@foreach x|y r body`: only the loops along the listed directions; the other index (here `k`)
 #   must come from the enclosing scope, and `I` is not defined.
 # - `@foreach reduction(+:s) r body`: serial loop in the fixed order `k, j, i`, so that a sum does
-#   not depend on the number of threads.
+#   not depend on the number of threads. `+`, `max` and `min` are the operators; several
+#   `reduction` options may be given.
+# - `@foreach inner r body`: plain loops, no threads; used for a `@foreach` nested in the body of
+#   another, which runs inside the kernel of the outer one.
+# - `@foreach host r body`: threaded loops on the CPU whatever the backend, for setup work on host
+#   arrays (initial fields are built on the host and copied to the fields once).
 # - `@foreach_dimension body`: `body` three times, for `x`, then `y`, then `z`. Identifiers ending
 #   in `_x` and properties `.x` are rotated $x \to y \to z \to x$.
 # - `@foreach_dimension x|y body`: only the `x` and `y` copies (the body is always written for `x`).
@@ -70,6 +75,113 @@ end
 directions(x) = nothing
 
 isreduction(ex) = ex isa Expr && ex.head === :call && ex.args[1] === :reduction
+# `reduction(op:s)` gives `(op, s)`; `+:s` parses as `+(:s)`, the other operators as `op:s`.
+function reduction_var(ex)
+    c = ex.args[2]
+    c.args[1] === :(:) ? (c.args[2], c.args[3]) : (c.args[1], c.args[2].value)
+end
+
+# ## Backends
+#
+# How `@foreach` runs its loops is chosen once, with a package preference:
+#
+# ```julia
+# using Preferences, JuNS
+# set_preferences!(JuNS, "loops" => "kernelabstractions")   # default "threads"
+# ```
+#
+# With `"threads"` the loops are plain Julia loops, threaded over the outer index and vectorized
+# along `x`. With `"kernelabstractions"` the body becomes a function of the indices,
+# `(i, j, k) -> body`, and a KernelAbstractions kernel calls it once per cell on the device held in
+# `DEVICE`. The three kernels below serve every body: each work item reads its
+# index, takes the cell from the ranges and calls the body. A kernel cannot launch another one, so
+# a `@foreach` nested in the body runs as plain loops (`inner`). Reductions stay serial loops in both
+# modes, so that their sums keep a fixed order.
+
+const LOOPS = @load_preference("loops", "threads")
+LOOPS in ("threads", "kernelabstractions") ||
+    error("the loops preference must be \"threads\" or \"kernelabstractions\", not \"$LOOPS\"")
+const DEVICE = Ref{Any}(KA.CPU())
+
+@kernel function cells1!(f, ri)
+    a = @index(Global)
+    @inbounds f(ri[a])
+end
+@kernel function cells2!(f, ri, rj)
+    a, b = @index(Global, NTuple)
+    @inbounds f(ri[a], rj[b])
+end
+@kernel function cells3!(f, ri, rj, rk)
+    a, b, c = @index(Global, NTuple)
+    @inbounds f(ri[a], rj[b], rk[c])
+end
+
+function launch(f, rs...)
+    any(isempty, rs) && return nothing
+    dev = DEVICE[]
+    (cells1!, cells2!, cells3!)[length(rs)](dev)(f, rs...; ndrange = map(length, rs))
+    KA.synchronize(dev)
+    nothing
+end
+
+# With kernels, a reduction runs in two passes. A kernel over the rows $(j, k)$ runs the body
+# serially along `i`, each reduction variable starting from the neutral element of its operator,
+# and stores the row result in a small array; the row results are then combined on the host,
+# together with the value the variable had before the loop. The order is fixed, so
+# the result does not depend on the device or the number of threads, but the grouping differs
+# from the serial loop of the `"threads"` mode (round-off).
+
+neutral(op) = op === :+ ? 0.0 : op === :max ? -Inf : op === :min ? Inf :
+    error("@foreach reduction: operator must be +, max or min, not $op")
+
+function launch_rows(f, ri, rj, rk, nvar)
+    parts = ntuple(_ -> KA.allocate(DEVICE[], Float64, length(rj), length(rk)), nvar)
+    launch((j, k) -> f(j, k, parts), rj, rk)
+    map(Array, parts)
+end
+
+# ## Memory
+#
+# Where the fields live is set once, by the array type `mem` given to `Sim` (`Array`, `CuArray`,
+# ...), and nothing else in the code depends on it. Fields are allocated with `zerofield`, small
+# arrays read by the kernels (grid spacings, coefficients) are moved with `device`, and the few
+# libraries that need host memory (MPI-IO, FFTW) reach it through `host(A)` and `host!(f, A)`: the
+# array itself on the CPU, a host copy on a GPU. `host!` runs `f` on the copy (or on `h`, a host
+# buffer kept by the caller) and copies the result back.
+#
+# `set_memory!` only records the array type; the kernels' backend is taken by `set_device!` from a
+# first field, after the grid setup, where each MPI task has already been given its own GPU.
+
+const MEM = Ref{Any}(Array)
+
+set_memory!(mem) = (MEM[] = mem; nothing)
+set_device!() = (DEVICE[] = KA.get_backend(zerofield((1, 1, 1))); nothing)
+
+zerofield(sz) = fill!(MEM[]{Float64}(undef, sz), 0.0)
+device(x) = Adapt.adapt(MEM[], x)
+host(A::Array) = A
+host(A) = Array(A)
+
+function host!(f, A, h = host(A))
+    h === A || copyto!(h, A)
+    f(h)
+    h === A || copyto!(A, h)
+    A
+end
+
+# `inner_loops` adds the `inner` option to every `@foreach` (and `@foreach_face`) nested in a body.
+
+function inner_loops(ex)
+    ex isa Expr || return ex
+    if ex.head === :macrocall && ex.args[1] === Symbol("@foreach")
+        return Expr(:macrocall, ex.args[1], ex.args[2], :inner, map(inner_loops, ex.args[3:end])...)
+    elseif ex.head === :macrocall && ex.args[1] === Symbol("@foreach_face")
+        a = ex.args[3:end]
+        return Expr(:macrocall, Symbol("@foreach"), ex.args[2], :inner, a[end-1],
+                    Expr(:macrocall, Symbol("@foreach_dimension"), ex.args[2], a[1:end-2]..., inner_loops(a[end])))
+    end
+    Expr(ex.head, map(inner_loops, ex.args)...)
+end
 
 # ## The macros
 #
@@ -93,10 +205,14 @@ end
 # `r` is evaluated a single time, and the macro returns `nothing`.
 
 macro foreach(args...)
-    r, body, dirs, serial = args[end-1], args[end], Set(XYZ), false
+    r, body, dirs, serial, inner, host = args[end-1], args[end], Set(XYZ), false, false, false
     for o in args[1:end-2]
         if isreduction(o)
             serial = true
+        elseif o === :inner
+            inner = true
+        elseif o === :host
+            host = true
         elseif (d = directions(o)) !== nothing
             dirs = d
         else
@@ -104,13 +220,47 @@ macro foreach(args...)
         end
     end
     loops = [(v, rg) for (v, rg, a) in ((:k, :_rk, :z), (:j, :_rj, :y), (:i, :_ri, :x)) if a in dirs]
+    if LOOPS == "kernelabstractions" && serial && !(inner || host)
+        dirs == Set(XYZ) || error("@foreach reduction: kernels need all three directions")
+        red = [reduction_var(o) for o in args[1:end-2] if isreduction(o)]
+        body = inner_loops(body)
+        vars = last.(red)
+        stores = [:(_parts[$q][j - first(_rj) + 1, k - first(_rk) + 1] = $v) for (q, v) in enumerate(vars)]
+        rows = Expr(:let, Expr(:block, (:($v = $(neutral(op))) for (op, v) in red)...),
+                    Expr(:block, :(for i in _ri
+                                       I = CartesianIndex(i, j, k)
+                                       $body
+                                   end), stores...))
+        comb = [op === :+ ? :($v = $v + sum(_res[$q])) :
+                op === :max ? :($v = max($v, maximum(_res[$q]))) : :($v = min($v, minimum(_res[$q])))
+                for (q, (op, v)) in enumerate(red)]
+        return esc(quote
+            let (_ri, _rj, _rk) = $r
+                _res = $launch_rows((j, k, _parts) -> begin $rows end, _ri, _rj, _rk, $(length(red)))
+                $(comb...)
+            end
+            nothing
+        end)
+    end
+    if LOOPS == "kernelabstractions" && !(serial || inner || host)
+        body = inner_loops(body)
+        f = length(dirs) == 3 ? :(I = CartesianIndex(i, j, k); $body) : body
+        vs, rgs = first.(reverse(loops)), last.(reverse(loops))
+        return esc(quote
+            let (_ri, _rj, _rk) = $r
+                $launch(($(vs...),) -> begin $f end, $(rgs...))
+            end
+            nothing
+        end)
+    end
+    host && (body = inner_loops(body))
     ex = length(dirs) == 3 ? :(I = CartesianIndex(i, j, k); $body) : body
     for (n, (v, rg)) in enumerate(reverse(loops))
         ex = n > 1 ? :(for $v in $rg; $ex; end) :
              v === :i && !serial ? :(@inbounds @simd ivdep for i in $rg; $ex; end) :
                                    :(for $v in $rg; @inbounds begin $ex end; end)
     end
-    serial || loops[1][1] === :i || (ex = :(Threads.@threads $ex))
+    serial || inner || loops[1][1] === :i || (ex = :(Threads.@threads $ex))
     esc(quote
         let (_ri, _rj, _rk) = $r
             $ex
@@ -166,6 +316,7 @@ struct Metric{V}
     hx::Float64; hy::Float64; hzc::V; hzf::V; wzm::V; wzp::V
 end
 Metric(g) = Metric(g.hl[1], g.hl[2], g.hzc, g.hzf, g.wzm, g.wzp)
+Adapt.@adapt_structure Metric
 Base.@propagate_inbounds hc(m, d, I) = d == 1 ? m.hx : d == 2 ? m.hy : m.hzc[I[3]]
 Base.@propagate_inbounds hf(m, d, I) = d == 1 ? m.hx : d == 2 ? m.hy : m.hzf[I[3]]
 Base.@propagate_inbounds wm(m, d, I) = d == 3 ? m.wzm[I[3]] : 1.0

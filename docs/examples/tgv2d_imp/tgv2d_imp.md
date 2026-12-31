@@ -5,7 +5,7 @@ $32 \times 32$ cells and one cell in $z$, $\nu = 0.01$, split over 2 MPI tasks a
 stops at $t = 1$.
 
 ```julia
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (32, 32, 1), L = (2π, 2π, π/16), ν = 1/100, init = :taylor_green_2d, along = :z,
           implicit = :all, ranks = (2, 1), stop = (t = 1.0,))

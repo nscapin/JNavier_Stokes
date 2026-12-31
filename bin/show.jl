@@ -81,7 +81,7 @@ if md !== nothing
         write(p, literate(f), "\n---\nSource: [`$f`]($(relpath(abspath(f), abspath(dirname(p)))))\n")
     end
     list = join(("- [`$f`]($(page_md(f)))" for f in files), "\n")
-    write(joinpath(md, "README.md"), "# JNavierStokes: the sources as pages\n\n" *
+    write(joinpath(md, "README.md"), "# JuNS: the sources as pages\n\n" *
           "Made by `bin/make_docs.sh` from the `.jl` files, which hold the text: edit those, not these pages.\n\n$list\n")
     exit()
 end
@@ -96,7 +96,7 @@ first_page = if length(files) == 1
 else
     readme = isfile("README.md") ? tohtml(read("README.md", String)) : ""
     list = join(("<li><a href=\"$(name(f))\">$f</a></li>" for f in files), "\n")
-    write(joinpath(dir, "index.html"), page("JNavierStokes", readme * "<h2>Source files</h2>\n<ul>\n$list\n</ul>"))
+    write(joinpath(dir, "index.html"), page("JuNS", readme * "<h2>Source files</h2>\n<ul>\n$list\n</ul>"))
     joinpath(dir, "index.html")
 end
 println(first_page)

@@ -1,4 +1,4 @@
-/* Starts Julia inside the calling program and forwards the jns_* calls to JNavierStokes.CAPI.
+/* Starts Julia inside the calling program and forwards the jns_* calls to JuNS.CAPI.
    The package environment is taken from JULIA_PROJECT. */
 #include <stdio.h>
 #include <julia.h>
@@ -25,7 +25,7 @@ int jns_init(const char *setup, int fcomm)
 {
   if (!jl_is_initialized())
     jl_init();
-  jl_value_t *v = jl_eval_string("using JNavierStokes; JNavierStokes.CAPI.pointers()");
+  jl_value_t *v = jl_eval_string("using JuNS; JuNS.CAPI.pointers()");
   if (failed() || !v)
     return 1;
   void **p = (void **) jl_array_data(v, void *);

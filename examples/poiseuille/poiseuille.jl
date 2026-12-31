@@ -5,7 +5,7 @@
 # forcing, which adjusts a uniform pressure gradient at every step. The run starts from rest, uses
 # explicit diffusion and stops at $t = 2$, two viscous times $h^2/\nu$; 2 x 2 MPI tasks.
 
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (8, 8, 32), ν = 1.0, bc = (z = wall(),), bulk_velocity = (x = 1.0,),
           ranks = (2, 2), stop = (t = 2.0,))

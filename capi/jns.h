@@ -1,4 +1,4 @@
-/* C interface of JNavierStokes: see src/capi.jl */
+/* C interface of JuNS: see src/capi.jl */
 #ifndef JNS_H
 #define JNS_H
 int jns_init(const char *setup, int fcomm);      /* setup: Julia file ending with a Sim; fcomm: MPI_Comm_c2f(comm), or -1 for MPI_COMM_WORLD */

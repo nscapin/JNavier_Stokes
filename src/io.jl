@@ -25,7 +25,8 @@ function io_field!(fh, A, ng, n, lo, disp, write)
     tg = subarray(ng, n, lo .- 1)
     tl = subarray(size(A), n, (1, 1, 1))
     MPI.File.set_view!(fh, disp*8, MPI.Datatype(Float64), tg)
-    write ? MPI.File.write_all(fh, MPI.Buffer(A, 1, tl)) : MPI.File.read_all!(fh, MPI.Buffer(A, 1, tl))
+    write ? MPI.File.write_all(fh, MPI.Buffer(host(A), 1, tl)) :
+            host!(h -> MPI.File.read_all!(fh, MPI.Buffer(h, 1, tl)), A)
     disp + prod(ng)
 end
 

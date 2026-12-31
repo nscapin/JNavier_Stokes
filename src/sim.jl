@@ -75,19 +75,22 @@ const COMM = Ref{Any}(nothing)
 
 """
     Sim(; ν, n, L, bc, init, stop, ..., tracers = Tracer[], boussinesq = nothing,
-        components = Component[], output = Output(), datadir = "data", comm = MPI.COMM_WORLD)
+        components = Component[], output = Output(), datadir = "data", comm = MPI.COMM_WORLD, mem = Array)
 
 Sets up grid, solvers and fields from the keywords listed in `setup.jl`. `tracers` are transported
 scalars, the first one driving the flow with `boussinesq = β`; `components` are user extensions,
-`output` the field outputs (`nothing`: none).
+`output` the field outputs (`nothing`: none). `mem` is the array type of the fields, `Array` on the
+CPU (`CuArray`, `ROCArray` on GPUs); the `@foreach` kernels run where the fields are.
 """
 function Sim(; tracers = Tracer[], boussinesq = nothing, components = Component[], output = Output(),
-             datadir = "data", comm = nothing, kw...)
+             datadir = "data", comm = nothing, mem = Array, kw...)
     MPI.Initialized() || MPI.Init()
     comm = something(comm, COMM[], MPI.COMM_WORLD)
     wtime0 = MPI.Wtime()
     prm = params(; nscal = length(tracers), kw...)
+    set_memory!(mem)
     g = Grid(prm, comm)
+    set_device!()
     prm.implicit && any(g.n[d] == 1 && g.ng[d] > 1 for d in 1:3) &&
         error("implicit diffusion needs at least 2 points per task along decomposed directions")
     pw = PencilWork(g.topo, g.ng, g.pencil_dir)
@@ -98,7 +101,7 @@ function Sim(; tracers = Tracer[], boussinesq = nothing, components = Component[
     sv = prm.implicit ? ntuple(c -> Solver(pw, g.ng, g.hl, g.hzc_glob, g.hzf_glob, prm.ubc[:, :, c], prm.ubc_val[:, :, c], cfs[c]), 3) :
                           nothing
     sz = g.n .+ 2
-    z() = @zeros(sz...)
+    z() = zerofield(sz)
     vec() = (x = z(), y = z(), z = z())
     u, rhs, rhs0 = vec(), vec(), vec()
     dif = prm.implicit ? vec() : rhs
@@ -147,7 +150,7 @@ end
 function start!(sim)
     prm, g = sim.prm, sim.g
     if prm.verbose
-        say(sim, " *** JNavierStokes build information ***")
+        say(sim, " *** JuNS build information ***")
         say(sim, " Julia version: ", VERSION, ", threads: ", Threads.nthreads())
         say(sim, " MPI version: ", strip(MPI.Get_library_version()))
         say(sim, "")

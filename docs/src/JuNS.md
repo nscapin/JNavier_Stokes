@@ -1,4 +1,4 @@
-# JNavierStokes
+# JuNS
 
 A solver for the incompressible Navier-Stokes equations
 
@@ -16,7 +16,7 @@ PencilArrays for the transposes of the Poisson solver). The loops over the grid 
 with one ghost layer.
 
 ```julia
-module JNavierStokes
+module JuNS
 
 using MPI, ImplicitGlobalGrid, ParallelStencil, PencilArrays, FFTW, Printf
 import PencilArrays: transpose!
@@ -54,4 +54,4 @@ end
 
 
 ---
-Source: [`src/JNavierStokes.jl`](../../src/JNavierStokes.jl)
+Source: [`src/JuNS.jl`](../../src/JuNS.jl)

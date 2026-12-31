@@ -5,7 +5,7 @@
 # at $U = 1$ by the bulk forcing, which adjusts a uniform pressure gradient at every step. The run
 # starts from rest and stops at $t = 1$, with explicit diffusion; 2 x 2 MPI tasks.
 
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (4, 32, 32), ν = 1.0, bc = (y = wall(), z = wall()), bulk_velocity = (x = 1.0,),
           ranks = (2, 2), stop = (t = 1.0,))
