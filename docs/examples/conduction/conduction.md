@@ -9,7 +9,7 @@ diffusivity 2, a uniform source $q = 1$, $s = 0$ at $z = 0$ and no flux at $z = 
 capped at 0.005.
 
 ```julia
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (8, 8, 32), ν = 1.0, bc = (z = wall(),), implicit = :all, dt_max = 0.005,
           tracers = [Tracer(κ = 1.0, bc = (z = (dirichlet(-0.5), dirichlet(0.5)),)),

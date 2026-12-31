@@ -14,7 +14,7 @@ the time step; the restart recomputes it from the same fields, so both runs use 
 $\Delta t$. `run_case` releases the grid after each run, but not MPI.
 
 ```julia
-using JNavierStokes
+using JuNS
 
 channel(; kw...) = run_case(; n = (16, 16, 16), L = (3, 1.5, 1), ν = 1/2000,
                             init = :poiseuille, perturb = true, bc = (z = wall(),), bulk_velocity = (x = 1.0,),

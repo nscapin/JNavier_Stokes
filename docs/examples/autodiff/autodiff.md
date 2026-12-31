@@ -26,8 +26,8 @@ $$
 Run with `julia --project=examples/autodiff examples/autodiff/autodiff.jl`.
 
 ```julia
-using JNavierStokes, ForwardDiff, Printf
-using JNavierStokes: Metric, diffusion
+using JuNS, ForwardDiff, Printf
+using JuNS: Metric, diffusion
 ```
 
 Ghost layers in x and y from the opposite side of the domain.

@@ -86,8 +86,8 @@ end
 # How `@foreach` runs its loops is chosen once, with a package preference:
 #
 # ```julia
-# using Preferences, JNavierStokes
-# set_preferences!(JNavierStokes, "loops" => "kernelabstractions")   # default "threads"
+# using Preferences, JuNS
+# set_preferences!(JuNS, "loops" => "kernelabstractions")   # default "threads"
 # ```
 #
 # With `"threads"` the loops are plain Julia loops, threaded over the outer index and vectorized

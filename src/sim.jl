@@ -150,7 +150,7 @@ end
 function start!(sim)
     prm, g = sim.prm, sim.g
     if prm.verbose
-        say(sim, " *** JNavierStokes build information ***")
+        say(sim, " *** JuNS build information ***")
         say(sim, " Julia version: ", VERSION, ", threads: ", Threads.nthreads())
         say(sim, " MPI version: ", strip(MPI.Get_library_version()))
         say(sim, "")

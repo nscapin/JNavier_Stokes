@@ -1,4 +1,4 @@
-# # JNavierStokes
+# # JuNS
 #
 # A solver for the incompressible Navier-Stokes equations
 #
@@ -15,7 +15,7 @@
 # `@foreach` macros of `stencil.jl`, threaded over the outer loops or run as KernelAbstractions kernels. All fields are 3D `Float64` arrays
 # with one ghost layer.
 
-module JNavierStokes
+module JuNS
 
 using MPI, ImplicitGlobalGrid, PencilArrays, FFTW, Printf, Preferences
 import KernelAbstractions as KA

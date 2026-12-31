@@ -1,4 +1,4 @@
-# JNavierStokes
+# JuNS
 
 A Julia solver for the incompressible Navier–Stokes equations: second-order finite differences
 on a staggered grid, pressure projection, and a direct FFT-based Poisson solver, the approach of
@@ -31,7 +31,7 @@ A case is a Julia program, as in Basilisk: the parameters are keywords, the outp
 the program runs the simulation. A channel at constant flow rate with a tracer heated from below:
 
 ```julia
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (64, 32, 48), L = (4, 2, 1), ν = 1/180,
           stretch = (:walls, 1.5),
@@ -88,8 +88,8 @@ inside the time step. This one writes the sum of $u_x^2/2 + u_y^2/2 + u_z^2/2$ o
 every `every` steps; its parameters are those of its constructor.
 
 ```julia
-using JNavierStokes, MPI
-import JNavierStokes: setup!, step_end!, finalize!
+using JuNS, MPI
+import JuNS: setup!, step_end!, finalize!
 
 Base.@kwdef mutable struct Energy <: Component
     every::Int = 1
@@ -232,7 +232,7 @@ value (`compare`) or with `ref.txt` (`regress`), and optionally `NP`, the number
 
 ## Next steps
 
-- GPU backend.
+- Full GPU backend.
 - Timing on clusters.
 
 This project is at an initial stage and should not be used now for large runs.

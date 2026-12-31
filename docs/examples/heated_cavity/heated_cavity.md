@@ -15,7 +15,7 @@ The run starts at rest from the conduction profile, linear in $x$, uses explicit
 at $t = 150$, in the steady state. It runs on a single task.
 
 ```julia
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (32, 1, 32), L = (1, 1/32, 1), ν = 1/118.678165819,
           bc = (x = wall(), z = wall()), gravity = (0, 0, -1),

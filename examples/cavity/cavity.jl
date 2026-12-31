@@ -6,7 +6,7 @@
 # from rest with explicit diffusion and stops at $t = 30$, long enough for the steady state. The $z$
 # direction is split over 4 MPI tasks.
 
-using JNavierStokes
+using JuNS
 
 sim = Sim(n = (32, 1, 32), L = (1, 1/32, 1), ν = 1/100,
           bc = (x = wall(), z = (wall(), wall(u = (1, 0, 0)))),

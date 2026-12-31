@@ -26,8 +26,8 @@ example. A C driver must be compiled with `-fPIC` (see `capi/Makefile`).
 module CAPI
 
 using MPI
-using ..JNavierStokes: Sim, COMM, start!, advance!, finish!, io_vars
-import ..JNavierStokes: finalize_global_grid
+using ..JuNS: Sim, COMM, start!, advance!, finish!, io_vars
+import ..JuNS: finalize_global_grid
 ```
 
 The C functions take no handle, so the run lives in a module-level reference: one run at a time per
