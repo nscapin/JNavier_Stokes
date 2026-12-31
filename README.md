@@ -23,7 +23,7 @@ transported scalars and Boussinesq buoyancy, on CPUs with MPI; a GPU backend is 
 - Scalars: explicit or implicit diffusion, source terms, forcing to a target mean, Boussinesq
   buoyancy.
 - Pencil (2D) domain decomposition: halos with ImplicitGlobalGrid, transposes with PencilArrays,
-  stencils as point kernels (ParallelStencil kept for the GPU backend).
+  `@foreach` loops as threaded loops or KernelAbstractions kernels (CPU, CUDA, ROCm, ...).
 
 ## A case
 

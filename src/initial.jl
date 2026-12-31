@@ -65,7 +65,7 @@ end
 # volume over the domain volume at the local grid index $k$. A field of zero mean is left alone.
 function set_mean!(P, ratio, mean, comm)     # ratio: grid volume ratio, local 0:n+1
     m = 0.0
-    @foreach reduction(+:m) axes(P) m += P[I]*ratio[k+1]
+    @foreach host reduction(+:m) axes(P) m += P[I]*ratio[k+1]
     m = MPI.Allreduce(m, +, comm)
     abs(m) > eps() && (P .= P ./ m .* mean)
 end
@@ -177,7 +177,7 @@ function init_velocity!(u, v, w, p, prm, g)
         is_duct && (u1d_t = log_profile(rt ./ l[idt], n[idt], ubulk*l[idt]/visc))
         is_noise = is_mean = true
     elseif ini === :taylor_green
-        @foreach rg begin
+        @foreach host rg begin
             z = g.zc[k+1]/l[3]*2*pi
             yc = xc(2, j)/l[2]*2*pi; yf = xf(2, j)/l[2]*2*pi
             x_c = xc(1, i)/l[1]*2*pi; x_f = xf(1, i)/l[1]*2*pi
@@ -186,7 +186,7 @@ function init_velocity!(u, v, w, p, prm, g)
         end
     elseif ini === :taylor_green_2d
         ih = prm.along; ia = mod(ih, 3) + 1; ib = mod(ih + 1, 3) + 1
-        @foreach rg begin
+        @foreach host rg begin
             c = (xc(1, i), xc(2, j), g.zc[k+1]); f = (xf(1, i), xf(2, j), g.zf[k+1])
             vel = zeros(3)
             vel[ia] =  ccos(f[ia])*csin(c[ib])*uref
@@ -197,7 +197,7 @@ function init_velocity!(u, v, w, p, prm, g)
     elseif ini === :antuono                   # Antuono, JFM 890, A23 (2020)
         a = Float64(4f0*sqrt(2f0)/3f0/sqrt(3f0))
         sh = 0.5*pi
-        @foreach rg begin
+        @foreach host rg begin
             zc_ = g.zc[k+1]/l[3]*2*pi + sh; zf_ = g.zf[k+1]/l[3]*2*pi + sh
             yc = xc(2, j)/l[2]*2*pi + sh; yf = xf(2, j)/l[2]*2*pi + sh
             x_c = xc(1, i)/l[1]*2*pi + sh; x_f = xf(1, i)/l[1]*2*pi + sh
@@ -223,7 +223,7 @@ function init_velocity!(u, v, w, p, prm, g)
         error("unknown initial velocity field :$ini")
     end
     if ini ∉ (:taylor_green, :taylor_green_2d, :antuono)
-        @foreach rg begin
+        @foreach host rg begin
             ii = (i, j, k)
             us[i+1, j+1, k+1] = u1d_t[ii[idt]]*u1d_n[ii[idn]]
         end
@@ -248,7 +248,7 @@ function init_velocity!(u, v, w, p, prm, g)
         rs = @. rs/l[ids]*2*pi
         rtt = @. rt/l[idt]*2*pi
         rft = [xf(idt, j) for j in 0:n[idt]+1] ./ l[idt] .* 2 .* pi
-        @foreach rg begin
+        @foreach host rg begin
             ii = (i, j, k) .+ 1
             x = rs[ii[ids]]; yc = rtt[ii[idt]]; yf = rft[ii[idt]]; zc = rnn[ii[idn]]; zf = rfn[ii[idn]]
             ut[ii...] =  csin(x)*ccos(yf)*ccos(zc)*ubulk
@@ -286,11 +286,11 @@ function init_scalar!(s, ini, bc, alpha, is_forced, scalf, g)
     else
         error("unknown initial tracer field :$ini")
     end
-    @foreach rg begin
+    @foreach host rg begin
         S[i+1, j+1, k+1] = s1d[k]
     end
     if ini === :linear_x
-        @foreach rg begin
+        @foreach host rg begin
             xx = (i + lo[1] - 1 - 0.5)*dl[1]/l[1]
             S[i+1, j+1, k+1] = (1 - xx)*bc[1, 1] + xx*bc[2, 1]
         end
